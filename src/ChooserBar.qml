@@ -93,6 +93,23 @@ Item {
             answerButton.forceActiveFocus(Qt.TabFocusReason)
     }
 
+    // New Folder sits before the name (or the answer, picking a folder), so
+    // Shift+Tab from there reaches it, and Tab from it goes back.
+    readonly property bool newFolderReachable: newFolderButton.visible && newFolderButton.enabled
+    // Tab and Shift+Tab between New Folder and where the bar takes the
+    // keyboard; false when the keyboard should leave the bar instead.
+    function moveWithin(step) {
+        if (step > 0 && newFolderButton.activeFocus) {
+            focusKeyboard()
+            return true
+        }
+        if (step < 0 && newFolderReachable && (nameField.activeFocus || (!naming && answerButton.activeFocus))) {
+            newFolderButton.forceActiveFocus(Qt.BacktabFocusReason)
+            return true
+        }
+        return false
+    }
+
     // The pane's own New Folder, as its menu and Ctrl+Shift+N open it.
     function newFolder() {
         if (canMakeFolder)
@@ -187,6 +204,13 @@ Item {
                 text: chooser.acceptLabel || (chooser.mode.startsWith("save") ? qsTr("Save")
                                             : chooser.mode === "directory" ? qsTr("Choose") : qsTr("Open"))
                 onClicked: root.answer(root.picked())
+                // Picking a folder, the answer is where Tab lands in the bar.
+                Keys.onBacktabPressed: (event) => {
+                    if (root.naming)
+                        event.accepted = false
+                    else
+                        root.host.moveKeyboard(-1)
+                }
             }
         }
     }

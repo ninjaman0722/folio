@@ -1208,12 +1208,25 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!naming(window, "Untitled Folder 2"));
         QVERIFY(!QFileInfo::exists(home.filePath("Untitled Folder 2")));
+
+        // The keyboard reaches it too: Shift+Tab from the name, and Tab back.
+        nameField->forceActiveFocus();
+        QTRY_VERIFY(nameField->hasActiveFocus());
+        QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QTRY_COMPARE(window->activeFocusItem(), newFolderButton(window));
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(nameField->hasActiveFocus());
         close(window);
 
         // Picking a folder offers it too.
         window = open(ChooserRequest::Open, true, "Pick a folder");
         QVERIFY(window);
         QTRY_VERIFY(newFolderButton(window));
+        // There Tab lands on the answer, and Shift+Tab from it on New Folder.
+        QVERIFY(QMetaObject::invokeMethod(window, "moveKeyboard", Q_ARG(QVariant, QVariant(1))));
+        QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem()->property("text").toString() == "Choose");
+        QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QTRY_COMPARE(window->activeFocusItem(), newFolderButton(window));
         close(window);
 
         // Opening files doesn't: there, nothing is made.
