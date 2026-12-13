@@ -57,13 +57,21 @@ ApplicationWindow {
     Timer { id: settleTimer; interval: 150; onTriggered: win.settled = true }
 
     property bool helpVisible: false
+    // What had the keyboard when the shortcuts were asked for (F1 works while
+    // typing a path or a name), given back to it when they close.
+    property Item helpReturn: null
     // The shortcuts take the keyboard while they're shown, and give it back
-    // to the files.
+    // to the field it came from, or else to the files.
     onHelpVisibleChanged: {
         if (helpVisible) {
+            helpReturn = activeFocusItem
             if (help.item)
                 help.item.forceActiveFocus()
+        } else if (helpReturn && helpReturn.visible && helpReturn.enabled) {
+            helpReturn.forceActiveFocus()
+            helpReturn = null
         } else {
+            helpReturn = null
             activePane.focusView()
         }
     }

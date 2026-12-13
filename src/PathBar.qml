@@ -140,7 +140,9 @@ Rectangle {
                 text = backend.completePath(text)
                 cursorPosition = text.length
             }
-            onActiveFocusChanged: if (!activeFocus && bar.editing) bar.stopEditing()
+            // The shortcuts (F1) borrow the keyboard and give it back here,
+            // so the path typed so far stays.
+            onActiveFocusChanged: if (!activeFocus && bar.editing && !(Window.window && Window.window.helpVisible)) bar.stopEditing()
         }
 
         PlainField {

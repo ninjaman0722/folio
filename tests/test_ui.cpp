@@ -5679,8 +5679,17 @@ private slots:
         QTRY_VERIFY(!f.window->property("helpVisible").toBool());
         QTest::keyClick(f.window, Qt::Key_L, Qt::ControlModifier);
         QTRY_VERIFY(f.pane->property("editingPath").toBool());
+        for (const char c : {'/', 't', 'm'})
+            QTest::keyClick(f.window, c);
         QTest::keyClick(f.window, Qt::Key_F1);
         QTRY_VERIFY(f.window->property("helpVisible").toBool());
+        // Closed, it gives the keyboard back to the path, as it was typed.
+        QTest::keyClick(f.window, Qt::Key_F1);
+        QTRY_VERIFY(!f.window->property("helpVisible").toBool());
+        QVERIFY(f.pane->property("editingPath").toBool());
+        auto *typed = qobject_cast<QQuickItem *>(f.window->activeFocusItem());
+        QVERIFY(typed);
+        QCOMPARE(typed->property("text").toString(), QStringLiteral("/tm"));
     }
 
     void sortSaidStaysInsideANarrowPane()
