@@ -452,7 +452,18 @@ Thumbnails::CacheLookup Thumbnails::probeCache(const QString &path, int size, bo
 }
 
 Thumbnails::CacheLookup Thumbnails::loadCached(const QString &path, int size, QImage *imageOut) const {
-    return probeCache(path, size, true, imageOut);
+    const CacheLookup probe = probeCache(path, size, true, imageOut);
+    // On a network mount the cache is all there is, so a failure marked
+    // before doesn't hide a thumbnail another app made since at some other
+    // size.
+    if (probe != CacheLookup::Failed || mayRead(path))
+        return probe;
+    QImage cached = cachedUpTo(path, bucketPixels(bucketFor(size)));
+    if (cached.isNull())
+        return probe;
+    if (imageOut)
+        *imageOut = std::move(cached);
+    return CacheLookup::Hit;
 }
 
 QImage Thumbnails::loadNow(const QString &path, const QString &mime, int size, bool *fresh, bool *failed,
@@ -465,8 +476,10 @@ QImage Thumbnails::loadNow(const QString &path, const QString &mime, int size, b
     const CacheLookup probe = probeCache(path, size, false, &cached, modifiedOut);
     if (probe == CacheLookup::Hit)
         return cached;
-    if (probe == CacheLookup::Failed || (stop && stop()))
+    if (stop && stop())
         return {};
+    if (probe == CacheLookup::Failed)
+        return mayRead(path) ? QImage() : cachedUpTo(path, bucketPixels(bucketFor(size)));
     // Made by nothing here, so nothing failed either.
     if (!mayRead(path))
         return cachedUpTo(path, bucketPixels(bucketFor(size)));

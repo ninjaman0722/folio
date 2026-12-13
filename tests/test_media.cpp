@@ -330,6 +330,41 @@ private slots:
         QCOMPARE(browsing.sharp(remote, "image/png", 1024, &fresh, &read).size(), QSize(128, 64));
         QVERIFY(!fresh);
         QVERIFY(!QFile::exists(dir.filePath("cache/large/" + Thumbnails::cacheKey(remote))));
+
+        // A failure marked once doesn't hide one another app made since at
+        // another size: on a share the cache is all there is.
+        const QString normal = dir.filePath("cache/normal/" + Thumbnails::cacheKey(remote));
+        const QImage made(normal);
+        QVERIFY(QFile::remove(normal));
+        const QDateTime modified = QFileInfo(remote).lastModified();
+        browsing.rememberFailure(remote, modified);
+        QImage found;
+        QCOMPARE(browsing.loadCached(remote, 256, &found), Thumbnails::CacheLookup::Failed);
+        QVERIFY(browsing.load(remote, "image/png", 256).isNull());
+        Thumbnails(dir.filePath("cache"), {dir.filePath("none")}).remember(made, remote, 128, modified);
+        QCOMPARE(browsing.loadCached(remote, 256, &found), Thumbnails::CacheLookup::Hit);
+        QCOMPARE(found.size(), QSize(128, 64));
+        QCOMPARE(browsing.load(remote, "image/png", 256).size(), QSize(128, 64));
+        {
+            ThumbnailProvider provider(&browsing);
+            auto *tile = provider.requestImageResponse(
+                "256/1/image%2Fpng/" + QString::fromUtf8(QUrl::toPercentEncoding(remote)), {});
+            QSignalSpy done(tile, &QQuickImageResponse::finished);
+            QVERIFY(done.wait(2000));
+            QVERIFY(tile->errorString().isEmpty());
+            std::unique_ptr<QQuickTextureFactory> texture(tile->textureFactory());
+            QVERIFY(texture);
+            QCOMPARE(texture->textureSize(), QSize(128, 64));
+            delete tile;
+        }
+        // Where Folio may read the file, its own failure still stands.
+        QVERIFY(previewing.load(remote, "image/png", 256).isNull());
+
+        // A local link to a file on the share is on the share too.
+        const QString link = dir.filePath("link.png");
+        QVERIFY(QFile::link("share/wide.png", link));
+        QVERIFY(!browsing.mayRead(link));
+        QVERIFY(previewing.mayRead(link));
     }
 
     void thumbnailsSetTextOnAPage()
