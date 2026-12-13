@@ -3920,11 +3920,15 @@ private slots:
         QTemporaryDir temp;
         // The table names real folders, so the test works in one with no links in its path.
         const QDir dir(QDir(temp.path()).canonicalPath());
-        QVERIFY(dir.mkpath("share/inner") && dir.mkpath("local/sub"));
+        QVERIFY(dir.mkpath("share/inner") && dir.mkpath("local/sub") && dir.mkpath("share/disk"));
         write(dir.filePath("share/a.png"), "x");
         write(dir.filePath("local/b.png"), "x");
+        write(dir.filePath("share/disk/d.png"), "x");
+        // A local disk mounted inside the share.
         write(dir.filePath("mountinfo"), "1 0 0:32 / / rw - ext4 /dev/sda1 rw\n2 1 0:40 / "
-                                             + dir.filePath("share").toUtf8() + " rw - nfs4 server:/export rw\n");
+                                             + dir.filePath("share").toUtf8() + " rw - nfs4 server:/export rw\n"
+                                             + "3 2 0:50 / " + dir.filePath("share/disk").toUtf8()
+                                             + " rw - ext4 /dev/sdb1 rw\n");
         NetworkMounts::useTable(dir.filePath("mountinfo"));
         const auto restore = qScopeGuard([] { NetworkMounts::useTable({}); });
 
@@ -3951,7 +3955,10 @@ private slots:
         QVERIFY(link("sub/../b.png", "local/back.png"));
         QVERIFY(link("missing.png", "dangling.png"));
         QVERIFY(link("local", "folder"));
-        for (const QString &local : QStringList{"near.png", "local/back.png", "dangling.png", "folder/b.png", "local/b.png"})
+        // The disk inside the share is local, reached directly or by a link.
+        QVERIFY(link("share/disk/d.png", "todisk.png"));
+        for (const QString &local : QStringList{"near.png", "local/back.png", "dangling.png", "folder/b.png", "local/b.png",
+                                               "share/disk/d.png", "share/disk", "todisk.png"})
             QVERIFY2(!NetworkMounts::contains(dir.filePath(local)), qPrintable(local));
     }
 };

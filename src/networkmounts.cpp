@@ -76,8 +76,10 @@ constexpr int maxLinks = 40;
 // Whether `path`, its links followed, ends up on a network mount. Each
 // part is checked against the table before its link (if any) is read, so
 // only links on local disks are read, and readlink() reads the link
-// itself, never what it points to. A chain too long to follow counts as
-// remote, since where it ends can't be told.
+// itself, never what it points to. A part on a share is taken as it is,
+// so a local disk mounted deeper inside the share still counts as local;
+// the deepest mount holding where the path ends decides. A chain too long
+// to follow counts as remote, since where it ends can't be told.
 bool reachesNetwork(const QList<Mount> &mounts, const QString &path) {
     if (contains(mounts, path))
         return true;
@@ -96,8 +98,10 @@ bool reachesNetwork(const QList<Mount> &mounts, const QString &path) {
             continue;
         }
         const QString next = done + '/' + part;
-        if (contains(mounts, next))
-            return true;
+        if (contains(mounts, next)) {
+            done = next;
+            continue;
+        }
         char target[PATH_MAX];
         const ssize_t n = ::readlink(QFile::encodeName(next).constData(), target, sizeof target);
         if (n <= 0) {
@@ -114,7 +118,7 @@ bool reachesNetwork(const QList<Mount> &mounts, const QString &path) {
         for (auto it = parts.crbegin(); it != parts.crend(); ++it)
             todo << *it;
     }
-    return false;
+    return contains(mounts, done.isEmpty() ? QStringLiteral("/") : done);
 }
 
 } // namespace
