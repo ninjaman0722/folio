@@ -721,6 +721,48 @@ private slots:
         QCOMPARE(model.get(0).value("path").toString(), b.filePath("report.txt"));
     }
 
+    void folderModelShowsFilesWrittenInPlace()
+    {
+        QTemporaryDir dir;
+        const QString a = dir.filePath("a.txt");
+        const QString b = dir.filePath("b.txt");
+        write(a, "one");
+        write(b, "two");
+        // Hours apart, so the order by date can't tie on a coarse clock.
+        const QDateTime past = QDateTime::currentDateTimeUtc().addDays(-2);
+        QFile(a).setFileTime(past, QFileDevice::FileModificationTime);
+        QFile(b).setFileTime(past.addSecs(3600), QFileDevice::FileModificationTime);
+
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        const int row = model.indexOf("a.txt");
+        QCOMPARE(model.get(row).value("size").toLongLong(), 3);
+
+        // Appended to, as `echo more >> a.txt` does: the same file, no
+        // rename, so the folder itself doesn't change. Only its row does.
+        QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        QFile file(a);
+        QVERIFY(file.open(QIODevice::Append));
+        file.write(" more");
+        file.close();
+        QTRY_COMPARE(model.get(row).value("size").toLongLong(), 8);
+        QCOMPARE(model.get(row).value("modified").toDateTime(), QFileInfo(a).lastModified());
+        QCOMPARE(reset.count(), 0);
+
+        // Newest first, a write moves the file to the top.
+        model.setSortMode("modified");
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(model.get(0).value("name").toString(), QString("a.txt"));
+        QFile other(b);
+        QVERIFY(other.open(QIODevice::Append));
+        other.write(" more");
+        other.close();
+        QTRY_COMPARE(model.get(0).value("name").toString(), QString("b.txt"));
+        QCOMPARE(model.get(0).value("size").toLongLong(), 8);
+    }
+
     void fileOpsKnowsTheEditorOmarchyOpens()
     {
         // The editor picked under Setup > Default > Editor, read the way

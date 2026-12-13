@@ -19,6 +19,7 @@
 // share on another machine, say) never freezes the window. Listing happens in
 // two passes: the entries first, then each subfolder's item count.
 class QFileInfo;
+class QSocketNotifier;
 class QMimeDatabase;
 
 class FolderModel : public QAbstractListModel, public QQmlParserStatus {
@@ -320,5 +321,19 @@ private:
     bool m_recountAll = false;
     QFileSystemWatcher m_watcher;
     QTimer m_debounce;
+    // A file written in place (appended to, or rewritten without a rename)
+    // changes nothing the folder's own watch sees, so the folder and those
+    // opened in place are also watched for writes, by one inotify of the
+    // model's own, and only the rows written to are read again.
+    void watchWrites(const QString &folder);
+    void unwatchWrites(const QString &folder);
+    void unwatchAllWrites();
+    void readWrites();
+    void refreshWritten();
+    int m_writes = -1;
+    QSocketNotifier *m_writesNotifier = nullptr;
+    QHash<int, QString> m_writeWatches;
+    QSet<QString> m_written;
+    QTimer m_writeSettle;
     QTimer m_staleClear;
 };

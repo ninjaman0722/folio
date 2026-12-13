@@ -23,6 +23,7 @@
 #include <QPair>
 #include <QSaveFile>
 #include <QScopeGuard>
+#include <QSocketNotifier>
 #include <QtConcurrent>
 #include <algorithm>
 #include <atomic>
@@ -37,7 +38,9 @@
 #include <tuple>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static QString desktopRecentFile() {
     return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
@@ -71,6 +74,11 @@ FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
             m_watcher.addPath(file);
     });
     connect(&m_debounce, &QTimer::timeout, this, &FolderModel::reload);
+    // Not restarted by every write, so a file being written all along (a
+    // download, a log) still shows it growing a few times a second.
+    m_writeSettle.setSingleShot(true);
+    m_writeSettle.setInterval(250);
+    connect(&m_writeSettle, &QTimer::timeout, this, &FolderModel::refreshWritten);
     m_staleClear.setSingleShot(true);
     m_staleClear.setInterval(150);
     connect(&m_staleClear, &QTimer::timeout, this, &FolderModel::clearEntries);
@@ -84,6 +92,9 @@ FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
 FolderModel::~FolderModel() {
     *m_latest = 0;
     *m_latestCount = 0;
+    delete m_writesNotifier;
+    if (m_writes >= 0)
+        ::close(m_writes);
 }
 
 // Never deleted, like Places', so a dead mount can't stop Folio quitting: a listing
@@ -368,6 +379,7 @@ void FolderModel::setPath(const QString &path) {
         m_watcher.removePaths(m_watcher.directories());
     if (!m_watcher.files().isEmpty())
         m_watcher.removePaths(m_watcher.files());
+    unwatchAllWrites();
     m_path = clean;
     m_recountAll = false;
     m_expanded.clear();
@@ -432,6 +444,7 @@ void FolderModel::loadPath() {
                 m_watcher.addPath(desktop);
         } else {
             m_watcher.addPath(m_path);
+            watchWrites(m_path);
         }
     }
     reload();
@@ -2437,6 +2450,7 @@ void FolderModel::setExpanded(int row, bool expanded) {
         for (auto it = m_expanded.begin(); it != m_expanded.end();) {
             if (*it == folder || it->startsWith(inside)) {
                 m_watcher.removePath(*it);
+                unwatchWrites(*it);
                 m_open.remove(*it);
                 m_opening.remove(*it);
                 it = m_expanded.erase(it);
@@ -2472,6 +2486,7 @@ void FolderModel::setExpanded(int row, bool expanded) {
 
     m_expanded.insert(folder);
     m_watcher.addPath(folder);
+    watchWrites(folder);
     emit dataChanged(at, at, {ExpandedRole});
     const quint64 opening = ++m_openings;
     m_opening.insert(folder, opening);
@@ -2546,6 +2561,7 @@ void FolderModel::failExpanded(const QString &folder, const QString &error) {
         m_open.remove(folder);
         m_opening.remove(folder);
         m_watcher.removePath(folder);
+        unwatchWrites(folder);
     }
     //: %1 is a folder's name, %2 why it couldn't be opened.
     emit expandFailed(tr("%1: %2").arg(QFileInfo(folder).fileName(), error));
@@ -2553,8 +2569,10 @@ void FolderModel::failExpanded(const QString &folder, const QString &error) {
 
 void FolderModel::forgetExpanded() {
     for (const QString &folder : std::as_const(m_expanded))
-        if (folder != m_path)
+        if (folder != m_path) {
             m_watcher.removePath(folder);
+            unwatchWrites(folder);
+        }
     m_expanded.clear();
     m_open.clear();
     m_opening.clear();
@@ -2570,6 +2588,115 @@ void FolderModel::collapseAll() {
             own.push_back(e);
     setEntries(own);
     pruneSelection();
+}
+
+void FolderModel::watchWrites(const QString &folder) {
+    if (m_writes < 0) {
+        m_writes = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (m_writes < 0)
+            return;
+        m_writesNotifier = new QSocketNotifier(m_writes, QSocketNotifier::Read);
+        connect(m_writesNotifier, &QSocketNotifier::activated, this, &FolderModel::readWrites);
+    }
+    // One watch on the folder itself, however many items it holds.
+    const int wd = ::inotify_add_watch(m_writes, QFile::encodeName(folder).constData(),
+                                       IN_MODIFY | IN_CLOSE_WRITE | IN_ONLYDIR | IN_EXCL_UNLINK);
+    // The same folder reached twice (through a link) keeps its first name.
+    if (wd >= 0 && !m_writeWatches.contains(wd))
+        m_writeWatches.insert(wd, folder);
+}
+
+void FolderModel::unwatchWrites(const QString &folder) {
+    for (auto it = m_writeWatches.begin(); it != m_writeWatches.end(); ++it) {
+        if (it.value() == folder) {
+            ::inotify_rm_watch(m_writes, it.key());
+            m_writeWatches.erase(it);
+            return;
+        }
+    }
+}
+
+void FolderModel::unwatchAllWrites() {
+    for (auto it = m_writeWatches.cbegin(); it != m_writeWatches.cend(); ++it)
+        ::inotify_rm_watch(m_writes, it.key());
+    m_writeWatches.clear();
+    m_written.clear();
+    m_writeSettle.stop();
+}
+
+void FolderModel::readWrites() {
+    alignas(struct inotify_event) char buffer[4096];
+    for (;;) {
+        const ssize_t got = ::read(m_writes, buffer, sizeof buffer);
+        if (got <= 0)
+            break;
+        for (ssize_t at = 0; at < got;) {
+            const auto *event = reinterpret_cast<const struct inotify_event *>(buffer + at);
+            at += ssize_t(sizeof(struct inotify_event)) + event->len;
+            if (event->mask & IN_Q_OVERFLOW) {
+                // Writes were missed: everything is read again.
+                m_debounce.start();
+            } else if (event->mask & IN_IGNORED) {
+                m_writeWatches.remove(event->wd);
+            } else if (event->len > 0 && !(event->mask & IN_ISDIR)) {
+                const auto folder = m_writeWatches.constFind(event->wd);
+                if (folder == m_writeWatches.cend())
+                    continue;
+                const QString prefix = folder->endsWith(QLatin1Char('/')) ? *folder : *folder + QLatin1Char('/');
+                m_written.insert(prefix + QFile::decodeName(event->name));
+            }
+        }
+    }
+    if (!m_written.isEmpty() && !m_writeSettle.isActive())
+        m_writeSettle.start();
+}
+
+void FolderModel::refreshWritten() {
+    const QSet<QString> written = std::exchange(m_written, {});
+    // By date or size a write can move the row, and a listing under way may
+    // have read the file before it: those are read again whole.
+    if (m_loading || m_sort == QLatin1String("modified") || m_sort == QLatin1String("oldest")
+        || m_sort == QLatin1String("size")) {
+        const bool listed = std::any_of(written.cbegin(), written.cend(),
+                                        [this](const QString &path) { return indexOfPath(path) >= 0; });
+        // Started, not restarted, so a file written all along can't put
+        // the re-read off for good.
+        if ((m_loading || listed) && !m_debounce.isActive())
+            m_debounce.start();
+        return;
+    }
+    QVector<Entry> *cached = recentListings().object(cacheKey());
+    QMimeDatabase mimes;
+    for (const QString &path : written) {
+        const int row = indexOfPath(path);
+        if (row < 0)
+            continue; // Hidden, filtered out, or not listed yet.
+        struct stat st;
+        int linkError = 0;
+        // Gone meanwhile: its deletion is the folder's own change.
+        if (!statEntry(AT_FDCWD, QFile::encodeName(path).constData(), &st, &linkError))
+            continue;
+        const Entry fresh = entryFromStat(m_entries[row].name, path, &st, mimes, linkError);
+        if (fresh.size == m_entries[row].size && fresh.modified == m_entries[row].modified)
+            continue;
+        const auto update = [&](QVector<Entry> &entries) {
+            for (Entry &e : entries) {
+                if (e.path == path) {
+                    e.size = fresh.size;
+                    e.modified = fresh.modified;
+                    return;
+                }
+            }
+        };
+        m_entries[row].size = fresh.size;
+        m_entries[row].modified = fresh.modified;
+        update(m_listed);
+        if (const auto open = m_open.find(QFileInfo(path).path()); open != m_open.end())
+            update(*open);
+        if (cached)
+            update(*cached);
+        emit dataChanged(index(row), index(row), {SizeRole, ModifiedRole});
+    }
 }
 
 int FolderModel::indexOfPath(const QString &path) const {
