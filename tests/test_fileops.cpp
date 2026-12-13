@@ -3199,9 +3199,12 @@ private slots:
         png->setData("image/png", QByteArray("\x89PNG\r\n\x1a\nfake", 12));
         clipboard->setMimeData(png);
         QVERIFY(ops.canPaste());
+        QSignalSpy asked(&ops, &FileOps::asked);
         ops.paste(dir.path());
+        // Asking clears an earlier error; the file is written off the UI thread.
+        QCOMPARE(asked.count(), 1);
+        QTRY_COMPARE(done.count(), 1);
         QCOMPARE(failed.count(), 0);
-        QCOMPARE(done.count(), 1);
         QCOMPARE(done.last().at(1).toString(), QString("Pasted Image.png"));
         QFile first(dir.filePath("Pasted Image.png"));
         QVERIFY(first.open(QIODevice::ReadOnly));
@@ -3212,6 +3215,7 @@ private slots:
         jpeg->setData("image/jpeg", "jpeg bytes");
         clipboard->setMimeData(jpeg);
         ops.paste(dir.path());
+        QTRY_COMPARE(done.count(), 2);
         QCOMPARE(done.last().at(1).toString(), QString("Pasted Image.jpg"));
         QVERIFY(QFile::exists(dir.filePath("Pasted Image.png")));
 
@@ -3223,6 +3227,7 @@ private slots:
         image->setImageData(red);
         clipboard->setMimeData(image);
         ops.paste(dir.path());
+        QTRY_COMPARE(done.count(), 3);
         const QString third = done.last().at(1).toString();
         QCOMPARE(third, QString("Pasted Image 2.png"));
         QCOMPARE(QImage(dir.filePath(third)).pixelColor(0, 0), QColor(Qt::red));
@@ -3247,6 +3252,27 @@ private slots:
         clipboard->setMimeData(text);
         QVERIFY(!ops.canPaste());
         QCOMPARE(failed.count(), 0);
+
+        // Not into a folder other work is under way in: a copy held there on
+        // a pipe nobody writes to.
+        QVERIFY(QDir(dir.path()).mkdir("busy"));
+        const QByteArray pipe = QFile::encodeName(dir.filePath("pipe"));
+        QVERIFY(mkfifo(pipe.constData(), 0600) == 0);
+        QPointer<FileOps> other = new FileOps;
+        const auto cleanup = qScopeGuard([&] {
+            other->cancel();
+            other->deleteWhenDone();
+            QTRY_VERIFY(!other);
+        });
+        clipboard->setMimeData(FileOps::mimeDataFor({dir.filePath("pipe")}, false));
+        other->paste(dir.filePath("busy"));
+        QVERIFY(!other->busy().isEmpty());
+        auto *again = new QMimeData;
+        again->setData("image/png", "png");
+        clipboard->setMimeData(again);
+        ops.paste(dir.filePath("busy"));
+        QTRY_COMPARE(failed.count(), 1);
+        QVERIFY(!QFile::exists(dir.filePath("busy/Pasted Image.png")));
     }
 
     void folderSortsAsTheCollatorCompares()
