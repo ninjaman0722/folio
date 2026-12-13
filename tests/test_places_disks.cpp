@@ -3961,8 +3961,10 @@ private slots:
         QVERIFY(link("local", "folder"));
         // The disk inside the share is local, reached directly or by a link.
         QVERIFY(link("share/disk/d.png", "todisk.png"));
+        QVERIFY(dir.mkpath("share/disk/sub"));
+        QVERIFY(link(dir.filePath("share/disk/sub/../d.png"), "updisk.png"));
         for (const QString &local : QStringList{"near.png", "local/back.png", "dangling.png", "folder/b.png", "local/b.png",
-                                               "share/disk/d.png", "share/disk", "todisk.png"})
+                                               "share/disk/d.png", "share/disk", "todisk.png", "updisk.png"})
             QVERIFY2(!NetworkMounts::contains(dir.filePath(local)), qPrintable(local));
     }
 };

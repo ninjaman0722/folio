@@ -108,6 +108,9 @@ bool reachesNetwork(const QList<Mount> &mounts, const QString &path) {
             unread = true;
             continue;
         }
+        // On a local disk again (one mounted inside a share), where going up
+        // from here leads is known.
+        unread = false;
         char target[PATH_MAX];
         const ssize_t n = ::readlink(QFile::encodeName(next).constData(), target, sizeof target);
         if (n <= 0) {
