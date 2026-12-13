@@ -304,9 +304,12 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
     struct Progress {
         FileOps::Job *job;
         goffset counted = 0;
+        // Whether GIO got as far as writing the copy.
+        bool started = false;
     } progress{job};
     const auto onProgress = [](goffset current, goffset, gpointer data) {
         auto *p = static_cast<Progress *>(data);
+        p->started = true;
         if (!p->job)
             return;
         p->job->bytes += current - p->counted;
@@ -319,10 +322,12 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
         ok = g_file_copy(source, target, G_FILE_COPY_NOFOLLOW_SYMLINKS, cancellable, onProgress, &progress, &problem);
     }
     // A copy that stopped partway goes, but never a file that was there:
-    // GIO answers EXISTS rather than write over one. Tidying up, or setting
-    // the time, waits a few seconds at most on a backend gone quiet.
+    // GIO answers EXISTS rather than write over one, and a Stop that lands
+    // before it began writing finds the name as it was. Tidying up, or
+    // setting the time, waits a few seconds at most on a backend gone quiet.
     constexpr int tidyMs = 5000;
-    if (!ok && !(problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_EXISTS))) {
+    const bool stoppedFirst = problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_CANCELLED) && !progress.started;
+    if (!ok && !stoppedFirst && !(problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_EXISTS))) {
         GCancellable *tidy = g_cancellable_new();
         {
             const GioWatch watch(tidy, nullptr, tidyMs);
