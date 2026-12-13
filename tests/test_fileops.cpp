@@ -3186,6 +3186,28 @@ private slots:
         QTRY_COMPARE(b.folder()->get(0).value("name").toString(), QString("zdir"));
     }
 
+    void copyToAnotherDriveCountsEveryByte()
+    {
+        // Pushed out to the drive a piece at a time, a big file still
+        // arrives whole and is counted exactly once.
+        QTemporaryDir from(QStringLiteral("/dev/shm/folio-test-XXXXXX")), to;
+        struct stat a, b;
+        if (!from.isValid() || ::stat(QFile::encodeName(from.path()).constData(), &a) != 0
+            || ::stat(QFile::encodeName(to.path()).constData(), &b) != 0 || a.st_dev == b.st_dev)
+            QSKIP("Needs /dev/shm on another drive than the temporary folder.");
+        QByteArray data(20 << 20, Qt::Uninitialized);
+        for (qsizetype i = 0; i < data.size(); ++i)
+            data[i] = char(i * 7 + i / 4096);
+        write(from.filePath("big.bin"), data);
+        FileOps::Job job;
+        QString error;
+        QVERIFY2(FileOps::copyRecursively(from.filePath("big.bin"), to.filePath("big.bin"), &error, false, &job), qPrintable(error));
+        QCOMPARE(job.bytes.load(), qint64(data.size()));
+        QFile copy(to.filePath("big.bin"));
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QVERIFY(copy.readAll() == data);
+    }
+
     void folderSortsAsTheCollatorCompares()
     {
         // Names that differ in case, accents, numbers and nothing at all,

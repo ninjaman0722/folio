@@ -271,6 +271,16 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
         return false;
     bool kernel = true, ok = true;
     QByteArray buffer;
+    // On another drive (a USB stick, say), what's written is pushed out to
+    // it as the copy goes, a piece behind, so the bytes counted are the
+    // drive's and not the page cache's. Otherwise a slow drive shows the
+    // copy done while gigabytes are still on their way, and ejecting it
+    // then waits for them.
+    struct stat sourceStat, targetStat;
+    bool pushOut = ::fstat(in.handle(), &sourceStat) == 0 && ::fstat(out.handle(), &targetStat) == 0
+                   && sourceStat.st_dev != targetStat.st_dev;
+    off64_t written = 0, pushed = 0, waited = 0;
+    constexpr off64_t piece = 8 << 20;
     for (;;) {
         if (job && job->cancelled) {
             ok = false;
@@ -303,9 +313,33 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
             ok = n == 0;
             break;
         }
-        if (job)
-            job->bytes += n;
+        written += n;
+        if (pushOut && written - pushed >= piece) {
+            // Start the new piece on its way, then wait for the one before
+            // it, so the drive always has the next to write. A drive that
+            // can't be asked (some FUSE ones) is left to the cache.
+            pushOut = ::sync_file_range(out.handle(), pushed, written - pushed, SYNC_FILE_RANGE_WRITE) == 0
+                      && ::sync_file_range(out.handle(), waited, pushed - waited,
+                                           SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE
+                                               | SYNC_FILE_RANGE_WAIT_AFTER) == 0;
+            if (job)
+                job->bytes += pushed - waited;
+            waited = pushed;
+            pushed = written;
+        } else if (!pushOut && job) {
+            job->bytes += written - waited;
+            waited = written;
+        }
     }
+    // A big file's last pieces are waited for before the copy says it's
+    // done. A small one is only started on its way: waiting for each of
+    // thousands would make the drive commit them one by one.
+    if (ok && pushOut && pushed > 0)
+        ok = ::fdatasync(out.handle()) == 0 || errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP;
+    else if (ok && pushOut)
+        (void)::sync_file_range(out.handle(), 0, 0, SYNC_FILE_RANGE_WRITE);
+    if (job)
+        job->bytes += written - waited;
     // Some drives (FAT, FUSE/GVfs) keep no permissions or reject timestamp
     // updates; the copy is still kept.
     if (ok) {
