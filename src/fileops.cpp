@@ -252,6 +252,12 @@ static bool writeAll(int fd, const char *data, qint64 size) {
     return true;
 }
 
+// Whether a sync call failed only because the drive can't be asked (some
+// FUSE ones), rather than because the write itself failed.
+static bool cantBeAsked(int error) {
+    return error == EINVAL || error == ESPIPE || error == ENOSYS || error == EOPNOTSUPP;
+}
+
 // Copies a file a piece at a time, so a big one can be stopped partway (and
 // is then removed), counting what's copied. copy_file_range lets the kernel
 // do the copying, which on btrfs shares the blocks rather than copying them;
@@ -316,12 +322,20 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
         written += n;
         if (pushOut && written - pushed >= piece) {
             // Start the new piece on its way, then wait for the one before
-            // it, so the drive always has the next to write. A drive that
-            // can't be asked (some FUSE ones) is left to the cache.
-            pushOut = ::sync_file_range(out.handle(), pushed, written - pushed, SYNC_FILE_RANGE_WRITE) == 0
-                      && ::sync_file_range(out.handle(), waited, pushed - waited,
-                                           SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE
-                                               | SYNC_FILE_RANGE_WAIT_AFTER) == 0;
+            // it, so the drive always has the next to write. The first piece
+            // has none before it: a length of 0 would mean the whole file.
+            // A drive that can't be asked (some FUSE ones) is left to the
+            // cache; one that fails the write fails the copy.
+            const bool pushing = ::sync_file_range(out.handle(), pushed, written - pushed, SYNC_FILE_RANGE_WRITE) == 0
+                                 && (pushed == waited
+                                     || ::sync_file_range(out.handle(), waited, pushed - waited,
+                                                          SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE
+                                                              | SYNC_FILE_RANGE_WAIT_AFTER) == 0);
+            if (!pushing && !cantBeAsked(errno)) {
+                ok = false;
+                break;
+            }
+            pushOut = pushing;
             if (job)
                 job->bytes += pushed - waited;
             waited = pushed;
@@ -334,10 +348,14 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
     // A big file's last pieces are waited for before the copy says it's
     // done. A small one is only started on its way: waiting for each of
     // thousands would make the drive commit them one by one.
-    if (ok && pushOut && pushed > 0)
-        ok = ::fdatasync(out.handle()) == 0 || errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP;
-    else if (ok && pushOut)
+    if (ok && pushOut && pushed > 0) {
+        ok = ::fdatasync(out.handle()) == 0 || cantBeAsked(errno);
+        // Stop pressed while the drive caught up still stops a move before
+        // its original goes.
+        ok = ok && !(job && job->cancelled);
+    } else if (ok && pushOut) {
         (void)::sync_file_range(out.handle(), 0, 0, SYNC_FILE_RANGE_WRITE);
+    }
     if (job)
         job->bytes += written - waited;
     // Some drives (FAT, FUSE/GVfs) keep no permissions or reject timestamp
