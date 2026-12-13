@@ -8,7 +8,9 @@
 #include <QDir>
 #include <QEventLoopLocker>
 #include <QFileInfo>
+#include <QBuffer>
 #include <QFutureWatcher>
+#include <QImage>
 #include <QGuiApplication>
 #include <QLocale>
 #include <QMimeData>
@@ -169,9 +171,24 @@ QStringList FileOps::pathsFrom(const QMimeData *data, bool *cut) {
     return paths;
 }
 
+// A picture on the clipboard rather than files (a screenshot, or one
+// copied from a browser): its type, kept as it came when it's a common
+// one, or PNG for anything else Qt can read as an image.
+static QString clipboardImageType(const QMimeData *data) {
+    if (!data)
+        return {};
+    for (const char *type : {"image/png", "image/jpeg", "image/webp", "image/gif"})
+        if (data->hasFormat(type))
+            return type;
+    return data->hasImage() ? QStringLiteral("image/png") : QString();
+}
+
 bool FileOps::canPaste() const {
     const auto *clipboard = QGuiApplication::clipboard();
-    return clipboard && !pathsFrom(clipboard->mimeData(), nullptr).isEmpty();
+    if (!clipboard)
+        return false;
+    const QMimeData *data = clipboard->mimeData();
+    return !pathsFrom(data, nullptr).isEmpty() || !clipboardImageType(data).isEmpty();
 }
 
 bool FileOps::isCut(const QString &path) const {
@@ -882,17 +899,69 @@ QStringList FileOps::transfer(const QStringList &paths, const QString &folder, M
 
 void FileOps::paste(const QString &folder) {
     bool cut = false;
-    const QStringList paths = pathsFrom(QGuiApplication::clipboard()->mimeData(), &cut);
-    if (paths.isEmpty())
+    const QMimeData *data = QGuiApplication::clipboard()->mimeData();
+    const QStringList paths = pathsFrom(data, &cut);
+    // Files win over a picture of them, which some apps put beside.
+    const QString imageType = paths.isEmpty() ? clipboardImageType(data) : QString();
+    if (paths.isEmpty() && imageType.isEmpty())
         return;
     // Only Delete puts things in the trash, with the note Restore needs.
     if (!QFileInfo(folder).isDir() || inTrash(folder)) {
         emit failed(tr("Files can't be pasted here."));
         return;
     }
+    if (!imageType.isEmpty()) {
+        pasteImage(data, imageType, folder);
+        return;
+    }
     // Cut files are gone from where they were once moved; pasting them
     // again would find nothing, so the clipboard lets go of them.
     transferOrQueue(paths, folder, cut ? Move : Copy, cut);
+}
+
+// Saves the clipboard's picture in `folder` as a new file, never over one
+// that's there, and selects it. Undo moves it to the trash.
+void FileOps::pasteImage(const QMimeData *data, const QString &type, const QString &folder) {
+    if (!canStart(Lane::Files)) {
+        emit failed(tr("Try again once the work under way is done."));
+        return;
+    }
+    QByteArray bytes = data->hasFormat(type) ? data->data(type) : QByteArray();
+    QString extension = type == "image/jpeg" ? QStringLiteral("jpg") : type.mid(6);
+    if (bytes.isEmpty()) {
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::WriteOnly);
+        qvariant_cast<QImage>(data->imageData()).save(&buffer, "PNG");
+        extension = "png";
+    }
+    if (bytes.isEmpty()) {
+        emit failed(tr("Couldn't paste the image."));
+        return;
+    }
+    for (int n = 1;; ++n) {
+        const QString name = (n == 1 ? tr("Pasted Image") : tr("Pasted Image %1").arg(n)) + '.' + extension;
+        const QString path = QDir(folder).filePath(name);
+        const QByteArray encoded = QFile::encodeName(path);
+        // O_EXCL: a name taken since, even by a dangling link, takes the next.
+        const int fd = ::open(encoded.constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0 && errno == EEXIST)
+            continue;
+        if (fd < 0) {
+            emit failed(tr("Couldn't paste the image: %1").arg(QString::fromLocal8Bit(strerror(errno))));
+            return;
+        }
+        const bool written = writeAll(fd, bytes.constData(), bytes.size());
+        const int why = written ? 0 : errno;
+        if (::close(fd) != 0 || !written) {
+            const int reason = why ? why : errno;
+            ::unlink(encoded.constData());
+            emit failed(tr("Couldn't paste the image: %1").arg(QString::fromLocal8Bit(strerror(reason))));
+            return;
+        }
+        remember({Copying, name, 1, {identified({true, path, {}})}});
+        emit done(folder, name);
+        return;
+    }
 }
 
 bool FileOps::sameDrive(const QString &path, const QString &folder) {

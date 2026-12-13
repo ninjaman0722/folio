@@ -3186,6 +3186,69 @@ private slots:
         QTRY_COMPARE(b.folder()->get(0).value("name").toString(), QString("zdir"));
     }
 
+    void pasteSavesAPictureOnTheClipboard()
+    {
+        QTemporaryDir dir;
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        FileOps ops;
+        QSignalSpy done(&ops, &FileOps::done);
+        QSignalSpy failed(&ops, &FileOps::failed);
+
+        // A PNG as it came, under a name that's free.
+        auto *png = new QMimeData;
+        png->setData("image/png", QByteArray("\x89PNG\r\n\x1a\nfake", 12));
+        clipboard->setMimeData(png);
+        QVERIFY(ops.canPaste());
+        ops.paste(dir.path());
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(done.count(), 1);
+        QCOMPARE(done.last().at(1).toString(), QString("Pasted Image.png"));
+        QFile first(dir.filePath("Pasted Image.png"));
+        QVERIFY(first.open(QIODevice::ReadOnly));
+        QCOMPARE(first.readAll(), QByteArray("\x89PNG\r\n\x1a\nfake", 12));
+
+        // A JPEG keeps its type.
+        auto *jpeg = new QMimeData;
+        jpeg->setData("image/jpeg", "jpeg bytes");
+        clipboard->setMimeData(jpeg);
+        ops.paste(dir.path());
+        QCOMPARE(done.last().at(1).toString(), QString("Pasted Image.jpg"));
+        QVERIFY(QFile::exists(dir.filePath("Pasted Image.png")));
+
+        // An image only Qt holds is saved as PNG, under the next free name
+        // rather than over the first.
+        QImage red(4, 4, QImage::Format_RGB32);
+        red.fill(Qt::red);
+        auto *image = new QMimeData;
+        image->setImageData(red);
+        clipboard->setMimeData(image);
+        ops.paste(dir.path());
+        const QString third = done.last().at(1).toString();
+        QCOMPARE(third, QString("Pasted Image 2.png"));
+        QCOMPARE(QImage(dir.filePath(third)).pixelColor(0, 0), QColor(Qt::red));
+
+        // Undo takes the last one away.
+        ops.undo();
+        QTRY_VERIFY(!QFile::exists(dir.filePath(third)));
+
+        // Files on the clipboard win over a picture of them.
+        write(dir.filePath("a.txt"), "x");
+        QVERIFY(QDir(dir.path()).mkdir("into"));
+        QMimeData *both = FileOps::mimeDataFor({dir.filePath("a.txt")}, false);
+        both->setData("image/png", "icon");
+        clipboard->setMimeData(both);
+        ops.paste(dir.filePath("into"));
+        QTRY_VERIFY(QFile::exists(dir.filePath("into/a.txt")));
+        QVERIFY(!QFile::exists(dir.filePath("into/Pasted Image.png")));
+
+        // Plain text is nothing to paste.
+        auto *text = new QMimeData;
+        text->setText("hello");
+        clipboard->setMimeData(text);
+        QVERIFY(!ops.canPaste());
+        QCOMPARE(failed.count(), 0);
+    }
+
     void folderSortsAsTheCollatorCompares()
     {
         // Names that differ in case, accents, numbers and nothing at all,
