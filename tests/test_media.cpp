@@ -16,6 +16,7 @@
 
 #include <sys/stat.h>
 
+#include "networkmounts.h"
 #include "previewer.h"
 
 class MediaTests : public FolioTestBase {
@@ -2202,6 +2203,34 @@ private slots:
         QTRY_COMPARE(previewer.index(), 2);
 
         window->close();
+    }
+
+    // A file on another machine whose name says nothing is left unread:
+    // opening it can wait on the network for good.
+    void describeLeavesFilesOnNetworkMountsUnsniffed()
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("share");
+        QImage img(64, 48, QImage::Format_RGB32);
+        img.fill(Qt::green);
+        const QString remote = dir.filePath("share/photo"), local = dir.filePath("photo");
+        QVERIFY(img.save(remote, "PNG"));
+        QVERIFY(img.save(local, "PNG"));
+        write(dir.filePath("mountinfo"), "1 0 0:32 / / rw - ext4 /dev/sda1 rw\n2 1 0:40 / "
+                                             + dir.filePath("share").toUtf8() + " rw - fuse.sshfs host:/ rw\n");
+        NetworkMounts::useTable(dir.filePath("mountinfo"));
+        const auto restore = qScopeGuard([] { NetworkMounts::useTable({}); });
+        const QString unnamed = "application/octet-stream";
+
+        Backend backend(dir.path());
+        backend.describe({{"path", local}, {"kind", "other"}, {"mime", unnamed}});
+        QTRY_COMPARE(backend.details().value("mime").toString(), QString("image/png"));
+        backend.describe({{"path", remote}, {"kind", "other"}, {"mime", unnamed}});
+        QTRY_COMPARE(backend.details().value("path").toString(), remote);
+        // Read as the name had it: no type of its own, no dimensions.
+        QVERIFY(!backend.details().contains("mime"));
+        QVERIFY(!backend.details().contains("kind"));
+        QVERIFY(!backend.details().contains("width"));
     }
 
     void describeSniffsExtensionlessMediaAndRepairedSymlinks()

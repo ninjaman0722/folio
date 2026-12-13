@@ -1,5 +1,6 @@
 #include "backend.h"
 #include "fileops.h"
+#include "networkmounts.h"
 #include "previewer.h"
 
 #include <QClipboard>
@@ -825,7 +826,10 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
         }
         // The type read is this file's alone: the pane believes it only for the path it was read from.
         const bool isDir = resolvedKind == "folder" || (haveStat && S_ISDIR(stx.stx_mode));
-        if (!isDir && (resolvedMime.isEmpty() || resolvedMime == "application/octet-stream")) {
+        // On another machine the name alone says: an open there can wait on
+        // the network for good.
+        if (!isDir && (resolvedMime.isEmpty() || resolvedMime == "application/octet-stream")
+            && !NetworkMounts::contains(path)) {
             const QString sniffed = FolderModel::typeByContent(path, QStringLiteral("application/octet-stream"));
             if (sniffed != "application/octet-stream") {
                 resolvedMime = sniffed;
