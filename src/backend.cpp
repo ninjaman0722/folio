@@ -754,7 +754,7 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
         });
         names->setFuture(QtConcurrent::run(listing, [path, latest = m_describing, generation] {
             const auto cancelled = [&] { return *latest != generation; };
-            if (cancelled() || !QFileInfo(path).isFile())
+            if (cancelled() || !QFileInfo(path).isFile() || NetworkMounts::contains(path))
                 return qMakePair(QString(), false);
             bool ok = false;
             const QString text = Previewer::archiveNames(path, 500, &ok, cancelled);
@@ -826,10 +826,12 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
         }
         // The type read is this file's alone: the pane believes it only for the path it was read from.
         const bool isDir = resolvedKind == "folder" || (haveStat && S_ISDIR(stx.stx_mode));
-        // On another machine the name alone says: an open there can wait on
-        // the network for good.
-        if (!isDir && (resolvedMime.isEmpty() || resolvedMime == "application/octet-stream")
-            && !NetworkMounts::contains(path)) {
+        // A file on another machine is left unopened, its type the name's
+        // alone: an open there can wait on the network for good. Previewing
+        // it, on purpose, reads it.
+        if (NetworkMounts::contains(path))
+            return read;
+        if (!isDir && (resolvedMime.isEmpty() || resolvedMime == "application/octet-stream")) {
             const QString sniffed = FolderModel::typeByContent(path, QStringLiteral("application/octet-stream"));
             if (sniffed != "application/octet-stream") {
                 resolvedMime = sniffed;

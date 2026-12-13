@@ -2257,17 +2257,20 @@ private slots:
         window->close();
     }
 
-    // A file on another machine whose name says nothing is left unread:
-    // opening it can wait on the network for good.
-    void describeLeavesFilesOnNetworkMountsUnsniffed()
+    // The details pane opens nothing on another machine: not to name a
+    // file, measure a picture or show a text's opening lines. An open there
+    // can wait on the network for good (#421).
+    void describeReadsNothingFromFilesOnNetworkMounts()
     {
         QTemporaryDir dir;
         QDir(dir.path()).mkpath("share");
         QImage img(64, 48, QImage::Format_RGB32);
         img.fill(Qt::green);
-        const QString remote = dir.filePath("share/photo"), local = dir.filePath("photo");
-        QVERIFY(img.save(remote, "PNG"));
-        QVERIFY(img.save(local, "PNG"));
+        for (const QString &folder : {dir.path(), dir.filePath("share")}) {
+            QVERIFY(img.save(folder + "/photo", "PNG"));
+            QVERIFY(img.save(folder + "/named.png", "PNG"));
+            write(folder + "/notes.txt", "hello\n");
+        }
         write(dir.filePath("mountinfo"), "1 0 0:32 / / rw - ext4 /dev/sda1 rw\n2 1 0:40 / "
                                              + dir.filePath("share").toUtf8() + " rw - fuse.sshfs host:/ rw\n");
         NetworkMounts::useTable(dir.filePath("mountinfo"));
@@ -2275,14 +2278,26 @@ private slots:
         const QString unnamed = "application/octet-stream";
 
         Backend backend(dir.path());
-        backend.describe({{"path", local}, {"kind", "other"}, {"mime", unnamed}});
-        QTRY_COMPARE(backend.details().value("mime").toString(), QString("image/png"));
-        backend.describe({{"path", remote}, {"kind", "other"}, {"mime", unnamed}});
-        QTRY_COMPARE(backend.details().value("path").toString(), remote);
-        // Read as the name had it: no type of its own, no dimensions.
-        QVERIFY(!backend.details().contains("mime"));
-        QVERIFY(!backend.details().contains("kind"));
-        QVERIFY(!backend.details().contains("width"));
+        // Once read: the path is only in what the reading found.
+        const auto describe = [&](const QString &path, const QString &kind, const QString &mime) {
+            backend.describe({{"path", path}, {"kind", kind}, {"mime", mime}});
+            const bool read = QTest::qWaitFor([&] { return backend.details().value("path").toString() == path; }, 5000);
+            return read ? backend.details() : QVariantMap{{"unread", true}};
+        };
+        QCOMPARE(describe(dir.filePath("photo"), "other", unnamed).value("mime").toString(), QString("image/png"));
+        QCOMPARE(describe(dir.filePath("named.png"), "image", "image/png").value("width").toInt(), 64);
+        QCOMPARE(describe(dir.filePath("notes.txt"), "text", "text/plain").value("text").toString(), QString("hello\n"));
+
+        // Read as the name had it: no type of its own, no dimensions, no text.
+        const QVariantMap photo = describe(dir.filePath("share/photo"), "other", unnamed);
+        const QVariantMap named = describe(dir.filePath("share/named.png"), "image", "image/png");
+        const QVariantMap notes = describe(dir.filePath("share/notes.txt"), "text", "text/plain");
+        for (const QVariantMap &read : {photo, named, notes})
+            QVERIFY(!read.contains("unread"));
+        QVERIFY(!photo.contains("mime"));
+        QVERIFY(!photo.contains("kind"));
+        QVERIFY(!named.contains("width"));
+        QVERIFY(!notes.contains("text"));
     }
 
     void describeSniffsExtensionlessMediaAndRepairedSymlinks()
