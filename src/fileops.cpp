@@ -29,6 +29,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <optional>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <poll.h>
 #include <sys/stat.h>
@@ -254,20 +256,55 @@ static bool writeAll(int fd, const char *data, qint64 size) {
     return true;
 }
 
+// Cancels a GIO call from beside it: when Stop is pressed, or once
+// `limitMs` has gone by, since a backend that stops answering sends nothing
+// that could be checked between pieces. Wakes the moment the call ends, so
+// a quick one waits for nothing.
+class GioWatch {
+public:
+    GioWatch(GCancellable *cancellable, FileOps::Job *job, int limitMs = -1)
+        : m_thread([this, cancellable, job, limitMs] {
+              const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(limitMs);
+              std::unique_lock lock(m_mutex);
+              while (!m_done) {
+                  if ((job && job->cancelled) || (limitMs >= 0 && std::chrono::steady_clock::now() >= until)) {
+                      g_cancellable_cancel(cancellable);
+                      return;
+                  }
+                  m_wake.wait_for(lock, std::chrono::milliseconds(stopCheckMs));
+              }
+          }) {}
+    ~GioWatch() {
+        {
+            std::lock_guard lock(m_mutex);
+            m_done = true;
+        }
+        m_wake.notify_all();
+        m_thread.join();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_wake;
+    bool m_done = false;
+    std::thread m_thread;
+};
+
 // GVfs's folder of mounts can't take every copy the way a drive does: an MTP
 // phone (or a game console's MTP responder) only takes a file sent whole, in
 // one go, and refuses the writes a copy makes through it. So a copy to or
 // from there is handed to GIO, which sends it to the mount's backend itself,
 // as `gio copy` does. Never over what's there, and stopped when asked.
 static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified) {
+    if (job && job->cancelled)
+        return false;
     GFile *source = g_file_new_for_path(QFile::encodeName(from).constData());
     GFile *target = g_file_new_for_path(QFile::encodeName(to).constData());
     GCancellable *cancellable = g_cancellable_new();
     struct Progress {
         FileOps::Job *job;
-        GCancellable *cancellable;
         goffset counted = 0;
-    } progress{job, cancellable};
+    } progress{job};
     const auto onProgress = [](goffset current, goffset, gpointer data) {
         auto *p = static_cast<Progress *>(data);
         if (!p->job)
@@ -275,33 +312,33 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
         p->job->bytes += current - p->counted;
         p->counted = current;
     };
-    // A backend that stops answering sends no progress, so Stop is watched
-    // for beside the copy rather than only between its pieces.
-    std::atomic<bool> finished = false;
-    std::thread watch;
-    if (job)
-        watch = std::thread([&] {
-            while (!finished) {
-                if (job->cancelled) {
-                    g_cancellable_cancel(cancellable);
-                    return;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(stopCheckMs));
-            }
-        });
     GError *problem = nullptr;
-    const bool ok = !(job && job->cancelled)
-                    && g_file_copy(source, target, G_FILE_COPY_NOFOLLOW_SYMLINKS, cancellable, onProgress, &progress,
-                                   &problem);
-    finished = true;
-    if (watch.joinable())
-        watch.join();
-    // A copy that stopped partway goes, but never a file that was there.
-    if (!ok && !(problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_EXISTS)))
-        g_file_delete(target, nullptr, nullptr);
-    if (ok && modified)
-        (void)g_file_set_attribute_uint64(target, G_FILE_ATTRIBUTE_TIME_MODIFIED, modified->tv_sec,
-                                          G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, nullptr, nullptr);
+    bool ok;
+    {
+        const GioWatch watch(cancellable, job);
+        ok = g_file_copy(source, target, G_FILE_COPY_NOFOLLOW_SYMLINKS, cancellable, onProgress, &progress, &problem);
+    }
+    // A copy that stopped partway goes, but never a file that was there:
+    // GIO answers EXISTS rather than write over one. Tidying up, or setting
+    // the time, waits a few seconds at most on a backend gone quiet.
+    constexpr int tidyMs = 5000;
+    if (!ok && !(problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_EXISTS))) {
+        GCancellable *tidy = g_cancellable_new();
+        {
+            const GioWatch watch(tidy, nullptr, tidyMs);
+            g_file_delete(target, tidy, nullptr);
+        }
+        g_object_unref(tidy);
+    }
+    if (ok && modified) {
+        GCancellable *tidy = g_cancellable_new();
+        {
+            const GioWatch watch(tidy, nullptr, tidyMs);
+            (void)g_file_set_attribute_uint64(target, G_FILE_ATTRIBUTE_TIME_MODIFIED, modified->tv_sec,
+                                              G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, tidy, nullptr);
+        }
+        g_object_unref(tidy);
+    }
     if (problem)
         g_error_free(problem);
     g_object_unref(cancellable);

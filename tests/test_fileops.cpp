@@ -3218,6 +3218,22 @@ private slots:
         stopped.cancelled = true;
         QVERIFY(!FileOps::copyRecursively(dir.filePath("big.bin"), dir.filePath("stopped.bin"), &error, false, &stopped));
         QVERIFY(!QFile::exists(dir.filePath("stopped.bin")));
+        // Nor does it touch a file already there.
+        QVERIFY(!FileOps::copyRecursively(dir.filePath("big.bin"), dir.filePath("there.bin"), &error, false, &stopped));
+        QVERIFY(there.seek(0));
+        QCOMPARE(there.readAll(), QByteArray("mine"));
+
+        // Watching for Stop holds up no copy: a folder of small files goes
+        // as fast as GIO takes them, not one Stop check apart.
+        QVERIFY(QDir(dir.path()).mkdir("small"));
+        for (int i = 0; i < 30; ++i)
+            write(dir.filePath(QString("small/%1.txt").arg(i)), "x");
+        FileOps::Job many;
+        QElapsedTimer clock;
+        clock.start();
+        QVERIFY2(FileOps::copyRecursively(dir.filePath("small"), dir.filePath("small copy"), &error, false, &many),
+                 qPrintable(error));
+        QVERIFY2(clock.elapsed() < 1500, qPrintable(QString::number(clock.elapsed())));
 
         // Moved, it keeps its modified time.
         write(dir.filePath("old.txt"), "old");
