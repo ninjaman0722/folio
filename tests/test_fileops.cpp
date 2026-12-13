@@ -3255,6 +3255,20 @@ private slots:
         QVERIFY(!ops.canPaste());
         QCOMPARE(failed.count(), 0);
 
+        // Stopped, a paste leaves nothing behind and says so.
+        QSignalSpy notice(&ops, &FileOps::notice);
+        auto *big = new QMimeData;
+        big->setData("image/png", QByteArray(64 << 20, 'x'));
+        clipboard->setMimeData(big);
+        const int made = done.count();
+        ops.paste(dir.path());
+        ops.cancel();
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QCOMPARE(notice.count(), 1);
+        QCOMPARE(notice.last().at(0).toString(), QString("Stopped pasting the image."));
+        QCOMPARE(done.count(), made);
+        QVERIFY(!QFile::exists(dir.filePath("Pasted Image 2.png")));
+
         // Not into a folder other work is under way in: a copy held there on
         // a pipe nobody writes to.
         QVERIFY(QDir(dir.path()).mkdir("busy"));

@@ -940,11 +940,12 @@ void FileOps::pasteImage(const QMimeData *data, const QString &type, const QStri
     const QString first = tr("Pasted Image"), next = tr("Pasted Image %1");
     struct Pasted {
         QString name, error;
+        bool stopped = false;
     };
     // Shown as other work is, so a slow drive doesn't make it look ignored.
     inBackground(
         [](const Job &) { return tr("Pasting the image…"); },
-        [given, image, extension, first, next, folder](Job &) {
+        [given, image, extension, first, next, folder](Job &job) {
             QByteArray bytes = given;
             if (bytes.isEmpty()) {
                 QBuffer buffer(&bytes);
@@ -953,7 +954,10 @@ void FileOps::pasteImage(const QMimeData *data, const QString &type, const QStri
             }
             if (bytes.isEmpty())
                 return Pasted{{}, tr("Couldn't paste the image.")};
+            job.totalBytes = bytes.size();
             for (int n = 1;; ++n) {
+                if (job.cancelled)
+                    return Pasted{{}, {}, true};
                 const QString name = (n == 1 ? first : next.arg(n)) + '.' + extension;
                 const QByteArray path = QFile::encodeName(QDir(folder).filePath(name));
                 // O_EXCL: a name taken since, even by a dangling link, takes the next.
@@ -962,7 +966,19 @@ void FileOps::pasteImage(const QMimeData *data, const QString &type, const QStri
                     continue;
                 if (fd < 0)
                     return Pasted{{}, tr("Couldn't paste the image: %1").arg(QString::fromLocal8Bit(strerror(errno)))};
-                const bool written = writeAll(fd, bytes.constData(), bytes.size());
+                // A piece at a time, so Stop is seen on a slow drive; what was
+                // written of a stopped paste goes.
+                bool written = true;
+                for (qint64 at = 0; written && at < bytes.size() && !job.cancelled; at += 1 << 20) {
+                    const qint64 size = qMin<qint64>(1 << 20, bytes.size() - at);
+                    written = writeAll(fd, bytes.constData() + at, size);
+                    job.bytes += size;
+                }
+                if (written && job.cancelled) {
+                    ::close(fd);
+                    ::unlink(path.constData());
+                    return Pasted{{}, {}, true};
+                }
                 const int why = written ? 0 : errno;
                 if (::close(fd) != 0 || !written) {
                     const int reason = why ? why : errno;
@@ -973,6 +989,10 @@ void FileOps::pasteImage(const QMimeData *data, const QString &type, const QStri
             }
         },
         [this, folder](const Pasted &pasted, const Job &) {
+            if (pasted.stopped) {
+                emit notice(tr("Stopped pasting the image."));
+                return;
+            }
             if (!pasted.error.isEmpty()) {
                 emit failed(pasted.error);
                 return;
@@ -980,7 +1000,8 @@ void FileOps::pasteImage(const QMimeData *data, const QString &type, const QStri
             const QString path = QDir(folder).filePath(pasted.name);
             remember({Copying, pasted.name, 1, {identified({true, path, {}})}});
             emit done(folder, pasted.name);
-        });
+        },
+        Lane::Files, {folder});
 }
 
 bool FileOps::sameDrive(const QString &path, const QString &folder) {
