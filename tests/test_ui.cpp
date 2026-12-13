@@ -5671,6 +5671,16 @@ private slots:
         QTRY_VERIFY(!f.window->property("helpVisible").toBool());
         QTRY_VERIFY(f.pane->hasActiveFocus());
         QTRY_VERIFY(f.pane->property("fileKeys").toBool());
+
+        // 5. F1 opens and closes it too, even while typing a path.
+        QTest::keyClick(f.window, Qt::Key_F1);
+        QTRY_VERIFY(f.window->property("helpVisible").toBool());
+        QTest::keyClick(f.window, Qt::Key_F1);
+        QTRY_VERIFY(!f.window->property("helpVisible").toBool());
+        QTest::keyClick(f.window, Qt::Key_L, Qt::ControlModifier);
+        QTRY_VERIFY(f.pane->property("editingPath").toBool());
+        QTest::keyClick(f.window, Qt::Key_F1);
+        QTRY_VERIFY(f.window->property("helpVisible").toBool());
     }
 
     void sortSaidStaysInsideANarrowPane()
