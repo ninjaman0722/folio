@@ -330,10 +330,15 @@ private:
     void unwatchAllWrites();
     void readWrites();
     void refreshWritten();
+    void applyWritten(const QVector<Entry> &fresh);
     int m_writes = -1;
     QSocketNotifier *m_writesNotifier = nullptr;
-    QHash<int, QString> m_writeWatches;
+    // Each watch's folder under every path it's open by.
+    QHash<int, QStringList> m_writeWatches;
     QSet<QString> m_written;
+    // The refresh whose reads are under way (0 for none).
+    quint64 m_refreshes = 0;
+    quint64 m_refreshing = 0;
     QTimer m_writeSettle;
     QTimer m_staleClear;
 };

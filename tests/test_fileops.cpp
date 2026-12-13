@@ -763,6 +763,199 @@ private slots:
         QCOMPARE(model.get(0).value("size").toLongLong(), 8);
     }
 
+    void folderModelTellsTheCurrentItemOfAWrite()
+    {
+        // The details column shows a snapshot of the current item, taken
+        // again on countChanged.
+        QTemporaryDir dir;
+        const QString a = dir.filePath("a.txt");
+        write(a, "one");
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        QSignalSpy counted(&model, &FolderModel::countChanged);
+        QFile file(a);
+        QVERIFY(file.open(QIODevice::Append));
+        file.write(" more");
+        file.close();
+        QTRY_COMPARE(model.get(model.indexOf("a.txt")).value("size").toLongLong(), 8);
+        QVERIFY(counted.count() > 0);
+    }
+
+    void folderModelKeepsLoadingAFolderWrittenTo()
+    {
+        // A write while the folder is read waits for the read instead of
+        // starting another: one queued behind other work would drop the
+        // read already done, and a folder written to all along would never
+        // show.
+        QTemporaryDir dir;
+        const QString a = dir.filePath("a.txt");
+        write(a, "one");
+        QThreadPool *pool = &FolderModel::listingPool();
+        pool->waitForDone();
+        const int threads = pool->maxThreadCount();
+        pool->setMaxThreadCount(1);
+        QSemaphore first(0), second(0);
+        const auto restore = qScopeGuard([&] {
+            first.release();
+            second.release();
+            pool->waitForDone();
+            pool->setMaxThreadCount(threads);
+        });
+        pool->start([&] { first.tryAcquire(1, 10000); });
+
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(model.loading());
+        pool->start([&] { second.tryAcquire(1, 10000); });
+        QFile file(a);
+        QVERIFY(file.open(QIODevice::Append));
+        file.write(" more");
+        file.close();
+        // Long enough for the write to be looked at, and anything it starts.
+        QTest::qWait(800);
+        QVERIFY(model.loading());
+
+        first.release();
+        QVERIFY(loaded.wait(3000));
+        second.release();
+        QTRY_COMPARE(model.get(model.indexOf("a.txt")).value("size").toLongLong(), 8);
+        QCOMPARE(loaded.count(), 1);
+    }
+
+    void folderModelRefreshesFilesNarrowedAway()
+    {
+        QTemporaryDir dir;
+        const QString a = dir.filePath("a.txt");
+        const QString b = dir.filePath("b.txt");
+        write(a, "one");
+        write(b, "two");
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+
+        // Written while out of sight, a.txt comes back with its new size.
+        model.setNarrow("b");
+        QCOMPARE(model.count(), 1);
+        for (const QString &path : {a, b}) {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::Append));
+            file.write(" more");
+            file.close();
+        }
+        QTRY_COMPARE(model.get(model.indexOf("b.txt")).value("size").toLongLong(), 8);
+        model.setNarrow(QString());
+        QCOMPARE(model.get(model.indexOf("a.txt")).value("size").toLongLong(), 8);
+
+        // By date, a write out of sight reads the folder again, so the file
+        // is in its new place once narrowing ends.
+        const QDateTime past = QDateTime::currentDateTimeUtc().addDays(-2);
+        const auto age = [](const QString &path, const QDateTime &when) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) && file.setFileTime(when, QFileDevice::FileModificationTime);
+        };
+        QVERIFY(age(a, past));
+        QVERIFY(age(b, past.addSecs(3600)));
+        model.setSortMode("modified");
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(model.get(0).value("name").toString(), QString("b.txt"));
+        model.setNarrow("b");
+        QFile file(a);
+        QVERIFY(file.open(QIODevice::Append));
+        file.write(" again");
+        file.close();
+        QVERIFY(loaded.wait(3000));
+        model.setNarrow(QString());
+        QCOMPARE(model.get(0).value("name").toString(), QString("a.txt"));
+        QCOMPARE(model.get(0).value("size").toLongLong(), 14);
+    }
+
+    void folderModelRefreshesAFolderOpenTwice()
+    {
+        // A folder and a link to it, both opened in place, share one watch.
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("real"));
+        QVERIFY(QFile::link(dir.filePath("real"), dir.filePath("link")));
+        const QString f = dir.filePath("real/f.txt");
+        write(f, "one");
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        model.setExpanded(model.indexOf("real"), true);
+        QTRY_COMPARE(model.count(), 3);
+        model.setExpanded(model.indexOf("link"), true);
+        QTRY_COMPARE(model.count(), 4);
+        const auto size = [&](const QString &path) { return model.get(model.indexOfPath(path)).value("size").toLongLong(); };
+
+        const auto append = [&] {
+            QFile file(f);
+            QVERIFY(file.open(QIODevice::Append));
+            file.write(" more");
+            file.close();
+        };
+        append();
+        QTRY_COMPARE(size(dir.filePath("real/f.txt")), 8);
+        QTRY_COMPARE(size(dir.filePath("link/f.txt")), 8);
+
+        // Closing one leaves the other watched.
+        model.setExpanded(model.indexOf("real"), false);
+        QTRY_COMPARE(model.count(), 3);
+        append();
+        QTRY_COMPARE(size(dir.filePath("link/f.txt")), 13);
+    }
+
+    void folderModelRefreshesFilesNamedLikeAByteOrderMark()
+    {
+        // A leading U+FEFF is part of the name, as the listing reads it.
+        QTemporaryDir dir;
+        const QString name = QString(QChar(0xFEFF)) + "bom.txt";
+        const QString path = dir.filePath(name);
+        write(path, "one");
+        // QTemporaryDir lists it without the mark, so can't remove it itself.
+        const auto remove = qScopeGuard([&] { QFile::remove(path); });
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        const int row = model.indexOfPath(path);
+        QVERIFY(row >= 0);
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::Append));
+        file.write(" more");
+        file.close();
+        QTRY_COMPARE(model.get(row).value("size").toLongLong(), 8);
+    }
+
+    void folderModelRefreshesManyFilesWrittenAtOnce()
+    {
+        QTemporaryDir dir;
+        for (int i = 0; i < 300; ++i)
+            write(dir.filePath(QString("%1.txt").arg(i)), "x");
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        for (int i = 0; i < 300; ++i) {
+            QFile file(dir.filePath(QString("%1.txt").arg(i)));
+            QVERIFY(file.open(QIODevice::Append));
+            file.write("yy");
+            file.close();
+        }
+        const auto allWritten = [&] {
+            for (int row = 0; row < model.count(); ++row)
+                if (model.get(row).value("size").toLongLong() != 3)
+                    return false;
+            return true;
+        };
+        QTRY_VERIFY(allWritten());
+        QCOMPARE(reset.count(), 0);
+    }
+
     void fileOpsKnowsTheEditorOmarchyOpens()
     {
         // The editor picked under Setup > Default > Editor, read the way

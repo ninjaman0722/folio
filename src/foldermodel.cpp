@@ -2601,18 +2601,25 @@ void FolderModel::watchWrites(const QString &folder) {
     // One watch on the folder itself, however many items it holds.
     const int wd = ::inotify_add_watch(m_writes, QFile::encodeName(folder).constData(),
                                        IN_MODIFY | IN_CLOSE_WRITE | IN_ONLYDIR | IN_EXCL_UNLINK);
-    // The same folder reached twice (through a link) keeps its first name.
-    if (wd >= 0 && !m_writeWatches.contains(wd))
-        m_writeWatches.insert(wd, folder);
+    if (wd < 0)
+        return;
+    // The same folder open under two paths (itself and a link to it) shares
+    // one watch, and each path has rows of its own to refresh.
+    QStringList &paths = m_writeWatches[wd];
+    if (!paths.contains(folder))
+        paths.append(folder);
 }
 
 void FolderModel::unwatchWrites(const QString &folder) {
     for (auto it = m_writeWatches.begin(); it != m_writeWatches.end(); ++it) {
-        if (it.value() == folder) {
+        if (!it->removeOne(folder))
+            continue;
+        // Kept while another path to the same folder is still open.
+        if (it->isEmpty()) {
             ::inotify_rm_watch(m_writes, it.key());
             m_writeWatches.erase(it);
-            return;
         }
+        return;
     }
 }
 
@@ -2622,6 +2629,8 @@ void FolderModel::unwatchAllWrites() {
     m_writeWatches.clear();
     m_written.clear();
     m_writeSettle.stop();
+    // What's still being read is for the folder left behind.
+    m_refreshing = 0;
 }
 
 void FolderModel::readWrites() {
@@ -2639,11 +2648,16 @@ void FolderModel::readWrites() {
             } else if (event->mask & IN_IGNORED) {
                 m_writeWatches.remove(event->wd);
             } else if (event->len > 0 && !(event->mask & IN_ISDIR)) {
-                const auto folder = m_writeWatches.constFind(event->wd);
-                if (folder == m_writeWatches.cend())
+                const auto folders = m_writeWatches.constFind(event->wd);
+                if (folders == m_writeWatches.cend())
                     continue;
-                const QString prefix = folder->endsWith(QLatin1Char('/')) ? *folder : *folder + QLatin1Char('/');
-                m_written.insert(prefix + QFile::decodeName(event->name));
+                // Decoded as the listing decodes names, so the path is its
+                // row's; a name it can't decode exactly isn't listed.
+                const QString name = exactFilename(event->name);
+                if (name.isNull())
+                    continue;
+                for (const QString &folder : *folders)
+                    m_written.insert((folder.endsWith(QLatin1Char('/')) ? folder : folder + QLatin1Char('/')) + name);
             }
         }
     }
@@ -2652,51 +2666,104 @@ void FolderModel::readWrites() {
 }
 
 void FolderModel::refreshWritten() {
+    // Held back while the folder is read, and looked at once it's shown:
+    // re-reading on every write could keep a folder that's written to all
+    // along (a log, a download) loading for good. Likewise while the last
+    // writes are still being looked at, so a slow mount doesn't pile up reads.
+    if (m_written.isEmpty() || m_loading || m_refreshing)
+        return;
     const QSet<QString> written = std::exchange(m_written, {});
-    // By date or size a write can move the row, and a listing under way may
-    // have read the file before it: those are read again whole.
-    if (m_loading || m_sort == QLatin1String("modified") || m_sort == QLatin1String("oldest")
-        || m_sort == QLatin1String("size")) {
-        const bool listed = std::any_of(written.cbegin(), written.cend(),
-                                        [this](const QString &path) { return indexOfPath(path) >= 0; });
+    // Narrowed, a file can be listed without a row: its saved entry is
+    // refreshed all the same, or it comes back stale when narrowing ends.
+    QSet<QString> hidden;
+    for (const Entry &e : std::as_const(m_listed))
+        if (written.contains(e.path))
+            hidden.insert(e.path);
+    QStringList paths;
+    for (const QString &path : written)
+        if (indexOfPath(path) >= 0 || hidden.contains(path))
+            paths.append(path);
+    if (paths.isEmpty())
+        return; // Hidden, filtered out, or not listed yet.
+    // By date or size a write can move the row: the folder is read again.
+    if (m_sort == QLatin1String("modified") || m_sort == QLatin1String("oldest") || m_sort == QLatin1String("size")) {
         // Started, not restarted, so a file written all along can't put
         // the re-read off for good.
-        if ((m_loading || listed) && !m_debounce.isActive())
+        if (!m_debounce.isActive())
             m_debounce.start();
         return;
     }
-    QVector<Entry> *cached = recentListings().object(cacheKey());
-    QMimeDatabase mimes;
-    for (const QString &path : written) {
-        const int row = indexOfPath(path);
-        if (row < 0)
-            continue; // Hidden, filtered out, or not listed yet.
-        struct stat st;
-        int linkError = 0;
-        // Gone meanwhile: its deletion is the folder's own change.
-        if (!statEntry(AT_FDCWD, QFile::encodeName(path).constData(), &st, &linkError))
-            continue;
-        const Entry fresh = entryFromStat(m_entries[row].name, path, &st, mimes, linkError);
-        if (fresh.size == m_entries[row].size && fresh.modified == m_entries[row].modified)
-            continue;
-        const auto update = [&](QVector<Entry> &entries) {
-            for (Entry &e : entries) {
-                if (e.path == path) {
-                    e.size = fresh.size;
-                    e.modified = fresh.modified;
-                    return;
-                }
+    // Read off the window's thread: a file on a slow mount, or a link to
+    // one, mustn't hold the window up.
+    const quint64 refresh = ++m_refreshes;
+    m_refreshing = refresh;
+    const quint64 generation = m_generation;
+    const QString folder = m_path;
+    const auto latest = m_latest;
+    auto *watcher = new QFutureWatcher<QVector<Entry>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, refresh, generation, folder] {
+        watcher->deleteLater();
+        if (refresh != m_refreshing)
+            return; // Another folder since.
+        m_refreshing = 0;
+        // Read again meanwhile, the folder's listing has these already.
+        if (generation == m_generation && folder == m_path)
+            applyWritten(watcher->result());
+        if (!m_written.isEmpty() && !m_writeSettle.isActive())
+            m_writeSettle.start();
+    });
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [paths, latest, generation] {
+        QVector<Entry> fresh;
+        QMimeDatabase mimes;
+        for (const QString &path : paths) {
+            if (*latest != generation)
+                break;
+            struct stat st;
+            int linkError = 0;
+            // Gone meanwhile: its deletion is the folder's own change.
+            if (statEntry(AT_FDCWD, QFile::encodeName(path).constData(), &st, &linkError))
+                fresh.push_back(entryFromStat(path.mid(path.lastIndexOf(QLatin1Char('/')) + 1), path, &st, mimes,
+                                              linkError));
+        }
+        return fresh;
+    }));
+}
+
+void FolderModel::applyWritten(const QVector<Entry> &fresh) {
+    QHash<QString, const Entry *> byPath;
+    byPath.reserve(fresh.size());
+    for (const Entry &e : fresh)
+        byPath.insert(e.path, &e);
+    // Each saved listing is gone over once, however many files were written.
+    const auto update = [&](QVector<Entry> &entries) {
+        for (Entry &e : entries) {
+            if (const auto it = byPath.constFind(e.path); it != byPath.cend()) {
+                e.size = (*it)->size;
+                e.modified = (*it)->modified;
             }
-        };
-        m_entries[row].size = fresh.size;
-        m_entries[row].modified = fresh.modified;
-        update(m_listed);
-        if (const auto open = m_open.find(QFileInfo(path).path()); open != m_open.end())
-            update(*open);
-        if (cached)
-            update(*cached);
-        emit dataChanged(index(row), index(row), {SizeRole, ModifiedRole});
+        }
+    };
+    QVector<int> rows;
+    for (const Entry &e : fresh) {
+        const int row = indexOfPath(e.path);
+        if (row < 0 || (m_entries[row].size == e.size && m_entries[row].modified == e.modified))
+            continue;
+        m_entries[row].size = e.size;
+        m_entries[row].modified = e.modified;
+        rows.push_back(row);
     }
+    update(m_listed);
+    for (QVector<Entry> &open : m_open)
+        update(open);
+    if (QVector<Entry> *cached = recentListings().object(cacheKey()))
+        update(*cached);
+    if (rows.isEmpty())
+        return;
+    emitRowsChanged(rows, SizeRole);
+    emitRowsChanged(std::move(rows), ModifiedRole);
+    // QML re-reads its get() snapshots (the current item, whose size, date
+    // and preview the details column shows) on countChanged.
+    emit countChanged();
 }
 
 int FolderModel::indexOfPath(const QString &path) const {
@@ -2709,6 +2776,9 @@ void FolderModel::setLoading(bool loading) {
         return;
     m_loading = loading;
     emit loadingChanged();
+    // Writes held back while the folder was read are looked at now.
+    if (!loading && !m_written.isEmpty() && !m_writeSettle.isActive())
+        m_writeSettle.start();
 }
 
 void FolderModel::setError(const QString &error) {
