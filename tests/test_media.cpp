@@ -280,6 +280,58 @@ private slots:
         QCOMPARE(QUrl(QString::fromUtf8(given.readAll()).trimmed()).toLocalFile(), local);
     }
 
+    // Browsing a network mount makes no thumbnails (#374): an open there
+    // can hang for good (#421). Ones already in the cache show, at any
+    // size, and the preview, opened on purpose, still makes its own.
+    void thumbnailsOnNetworkMountsComeFromTheCacheAlone()
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("share");
+        QImage picture(800, 400, QImage::Format_RGB32);
+        picture.fill(Qt::red);
+        const QString remote = dir.filePath("share/wide.png"), note = dir.filePath("share/note.txt");
+        QVERIFY(picture.save(remote));
+        write(note, "hello world");
+        write(dir.filePath("mountinfo"), "1 0 0:32 / / rw - ext4 /dev/sda1 rw\n2 1 0:40 / "
+                                             + dir.filePath("share").toUtf8() + " rw - fuse.sshfs host:/ rw\n");
+        NetworkMounts::useTable(dir.filePath("mountinfo"));
+        const auto restore = qScopeGuard([] { NetworkMounts::useTable({}); });
+
+        Thumbnails browsing(dir.filePath("cache"), {dir.filePath("none")});
+        QVERIFY(!browsing.mayRead(remote));
+        QVERIFY(browsing.mayRead(dir.filePath("wide.png")));
+        QVERIFY(browsing.load(remote, "image/png", 256).isNull());
+        bool fresh = true;
+        QDateTime read;
+        QVERIFY(browsing.sharp(remote, "image/png", 1024, &fresh, &read).isNull());
+        QVERIFY(!fresh);
+        // Nothing made, and nothing marked failed, so a later one is still taken.
+        QVERIFY(!QFile::exists(dir.filePath("cache")));
+
+        // Through the provider, the text page isn't read either.
+        {
+            ThumbnailProvider provider(&browsing);
+            auto *page = provider.requestImageResponse(
+                "page/128/1/ffffff/000000/" + QString::fromUtf8(QUrl::toPercentEncoding(note)), {});
+            QSignalSpy done(page, &QQuickImageResponse::finished);
+            QVERIFY(done.wait(2000));
+            QCOMPARE(page->errorString(), QString("No thumbnail"));
+            delete page;
+        }
+
+        Thumbnails previewing(dir.filePath("cache"), {dir.filePath("none")});
+        previewing.setReadsNetworkFiles(true);
+        QVERIFY(previewing.mayRead(remote));
+        QCOMPARE(previewing.load(remote, "image/png", 128).size(), QSize(128, 64));
+        QVERIFY(QFile::exists(dir.filePath("cache/normal/" + Thumbnails::cacheKey(remote))));
+
+        // Browsing now shows that one, though it asked for a larger size.
+        QCOMPARE(browsing.load(remote, "image/png", 256).size(), QSize(128, 64));
+        QCOMPARE(browsing.sharp(remote, "image/png", 1024, &fresh, &read).size(), QSize(128, 64));
+        QVERIFY(!fresh);
+        QVERIFY(!QFile::exists(dir.filePath("cache/large/" + Thumbnails::cacheKey(remote))));
+    }
+
     void thumbnailsSetTextOnAPage()
     {
         QTemporaryDir dir;

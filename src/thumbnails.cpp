@@ -1,6 +1,7 @@
 #include "thumbnails.h"
 #include "foldermodel.h"
 #include "mounter.h"
+#include "networkmounts.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -339,6 +340,8 @@ QImage Thumbnails::sharp(const QString &path, const QString &mime, int pixels, b
         return cached;
     if (stop && stop())
         return {};
+    if (!mayRead(path))
+        return cachedUpTo(path, pixels);
     QImageReader reader(path);
     reader.setAutoTransform(true);
     if (!reader.canRead())
@@ -400,6 +403,23 @@ QImage Thumbnails::cached(const QString &path) const {
     return {};
 }
 
+bool Thumbnails::mayRead(const QString &path) const {
+    return m_readsNetworkFiles || !NetworkMounts::contains(path);
+}
+
+QImage Thumbnails::cachedUpTo(const QString &path, int pixels) const {
+    // Another app may have made it at a size other than the one asked for.
+    for (const int size : {1024, 512, 256, 128}) {
+        QImage image;
+        if (probeCache(path, size, true, &image) != CacheLookup::Hit)
+            continue;
+        if (image.width() > pixels || image.height() > pixels)
+            image = image.scaled(pixels, pixels, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        return image;
+    }
+    return {};
+}
+
 Thumbnails::CacheLookup Thumbnails::probeCache(const QString &path, int size, bool localOnly,
                                                QImage *imageOut, QDateTime *modifiedOut) const {
     const QString key = cacheKey(path);
@@ -447,6 +467,9 @@ QImage Thumbnails::loadNow(const QString &path, const QString &mime, int size, b
         return cached;
     if (probe == CacheLookup::Failed || (stop && stop()))
         return {};
+    // Made by nothing here, so nothing failed either.
+    if (!mayRead(path))
+        return cachedUpTo(path, bucketPixels(bucketFor(size)));
 
     // A folder's peek asks for any picture ("image/*"); named by extension,
     // as the grid names it, it goes to the same thumbnailer as its tile.
@@ -859,8 +882,8 @@ QQuickImageResponse *ThumbnailProvider::requestImageResponse(const QString &id, 
         const QColor paper = QColor::fromString("#" + parts.at(3));
         const QColor ink = QColor::fromString("#" + parts.at(4));
         const QString path = QUrl::fromPercentEncoding(parts.mid(5).join('/').toUtf8());
-        dispatch(m_pool, 0, response, stopped, {}, [path, size, paper, ink] {
-            return Thumbnails::textPage(path, size, paper, ink);
+        dispatch(m_pool, 0, response, stopped, {}, [thumbnails, path, size, paper, ink] {
+            return thumbnails->mayRead(path) ? Thumbnails::textPage(path, size, paper, ink) : QImage();
         });
         return response;
     }
