@@ -5658,8 +5658,10 @@ private slots:
         QTest::keyClick(f.window, Qt::Key_H, Qt::ControlModifier);
         QTRY_VERIFY(f.backend->folder()->showHidden());
         QTRY_COMPARE(f.backend->folder()->count(), 4);
+        QVERIFY(Backend::showHiddenDefault());
         QTest::keyClick(f.window, Qt::Key_H, Qt::ControlModifier);
         QTRY_VERIFY(!f.backend->folder()->showHidden());
+        QVERIFY(!Backend::showHiddenDefault());
         QTRY_COMPARE(f.backend->folder()->count(), 3);
 
         // 4. Help button (?) toggles helpVisible and restores pane focus on dismiss.

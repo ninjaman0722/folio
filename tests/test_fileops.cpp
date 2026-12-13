@@ -3186,6 +3186,44 @@ private slots:
         QTRY_COMPARE(b.folder()->get(0).value("name").toString(), QString("zdir"));
     }
 
+    void backendRemembersShowHidden()
+    {
+        QTemporaryDir home, config;
+        write(home.filePath("a.txt"), "x");
+        write(home.filePath(".hidden"), "x");
+        const QString settings = config.filePath("folio.conf");
+        Backend::setSettingsFile(settings);
+        const auto reset = qScopeGuard([] { Backend::setSettingsFile({}); });
+
+        Backend a(home.path()), b(home.path());
+        QVERIFY(!a.folder()->showHidden());
+        a.navigate(home.path());
+        b.navigate(home.path());
+        QTRY_COMPARE(a.folder()->count(), 1);
+        QTRY_COMPARE(b.folder()->count(), 1);
+
+        // Toggling shows them in this pane only, and is remembered.
+        a.setShowHidden(true);
+        QTRY_COMPARE(a.folder()->count(), 2);
+        QVERIFY(!b.folder()->showHidden());
+        QVERIFY(Backend::showHiddenDefault());
+        QVERIFY(QSettings(settings, QSettings::IniFormat).value("showHidden").toBool());
+
+        // The next pane or window starts with them shown.
+        Backend c(home.path());
+        QVERIFY(c.folder()->showHidden());
+        c.navigate(home.path());
+        QTRY_COMPARE(c.folder()->count(), 2);
+
+        // Selecting a dot-file shows hidden files without changing the default.
+        c.setShowHidden(false);
+        QVERIFY(!Backend::showHiddenDefault());
+        b.folder()->setShowHidden(true);
+        QVERIFY(!Backend::showHiddenDefault());
+        Backend d(home.path());
+        QVERIFY(!d.folder()->showHidden());
+    }
+
     void folderSortsAsTheCollatorCompares()
     {
         // Names that differ in case, accents, numbers and nothing at all,
