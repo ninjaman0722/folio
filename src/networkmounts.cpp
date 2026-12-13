@@ -88,18 +88,24 @@ bool reachesNetwork(const QList<Mount> &mounts, const QString &path) {
     // The part followed so far, with no links left in it; empty is the root.
     QString done;
     int links = 0;
+    // Whether `done` holds a part on a share whose link, if it is one, wasn't
+    // read: going up from there can't be told as text, so it counts as remote.
+    bool unread = false;
     while (!todo.isEmpty()) {
         const QString part = todo.takeLast();
         if (part == QLatin1String("."))
             continue;
         // Links are already gone from `done`, so going up is plain text.
         if (part == QLatin1String("..")) {
+            if (unread)
+                return true;
             done.truncate(qMax(0, done.lastIndexOf('/')));
             continue;
         }
         const QString next = done + '/' + part;
         if (contains(mounts, next)) {
             done = next;
+            unread = true;
             continue;
         }
         char target[PATH_MAX];
@@ -112,8 +118,10 @@ bool reachesNetwork(const QList<Mount> &mounts, const QString &path) {
             return true;
         const QString to = QFile::decodeName(QByteArray(target, n));
         // A relative target goes on from the link's own folder.
-        if (to.startsWith('/'))
+        if (to.startsWith('/')) {
             done.clear();
+            unread = false;
+        }
         const QStringList parts = to.split('/', Qt::SkipEmptyParts);
         for (auto it = parts.crbegin(); it != parts.crend(); ++it)
             todo << *it;
