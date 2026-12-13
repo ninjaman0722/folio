@@ -3,7 +3,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // What a file chooser's window adds to a Folio window, along the bottom:
-// the name to save under, Cancel, and the button that answers. (The app's
+// New Folder when saving or picking a folder, the name to save under,
+// Cancel, and the button that answers. (The app's
 // filters are at the foot of the sidebar, with the other ways of showing
 // the files.)
 // The answer comes from the pane used last, with what's selected there;
@@ -21,7 +22,12 @@ Item {
     readonly property bool asking: confirm.visible
     readonly property bool typing: nameField.activeFocus || asking
     // Whether the window's Tab has stopped here.
-    readonly property bool hasKeyboard: nameField.activeFocus || cancelButton.activeFocus || answerButton.activeFocus
+    readonly property bool hasKeyboard: nameField.activeFocus || newFolderButton.activeFocus || cancelButton.activeFocus
+                                        || answerButton.activeFocus
+    // Saving, or picking a folder, the folder wanted may not exist yet. Not
+    // in the trash or a plugin's view, as the pane's own New Folder isn't.
+    readonly property bool makesFolders: chooser.mode !== "open"
+    readonly property bool canMakeFolder: !!pane && !pane.inTrash && !pane.inView
     // Something else in the window is asking a question: the bar waits
     // for it, rather than answering the app from under it.
     readonly property bool waiting: asking || (!!pane && pane.asking) || (!!host && host.helpVisible)
@@ -87,6 +93,12 @@ Item {
             answerButton.forceActiveFocus(Qt.TabFocusReason)
     }
 
+    // The pane's own New Folder, as its menu and Ctrl+Shift+N open it.
+    function newFolder() {
+        if (canMakeFolder)
+            pane.openNewFolder(pane.paneBackend.path)
+    }
+
     function focusName() {
         nameField.forceActiveFocus()
         const dot = fileOps.extensionStart(nameField.text, false)
@@ -118,6 +130,13 @@ Item {
         }
     }
     Shortcut { sequences: ["Ctrl+Return", "Ctrl+Enter"]; enabled: !root.waiting; onActivated: root.answer(root.picked()) }
+    // The files' shortcuts are off while the name is typed, but naming a
+    // file and needing a folder for it go together.
+    Shortcut {
+        sequence: "Ctrl+Shift+N"
+        enabled: root.makesFolders && root.canMakeFolder && nameField.activeFocus && !root.waiting
+        onActivated: root.newFolder()
+    }
 
     Rectangle {
         id: bar
@@ -137,6 +156,13 @@ Item {
             anchors.rightMargin: 12
             spacing: 10
 
+            PlainButton {
+                id: newFolderButton
+                visible: root.makesFolders
+                enabled: root.canMakeFolder
+                text: qsTr("New Folder")
+                onClicked: root.newFolder()
+            }
             PlainField {
                 id: nameField
                 visible: root.naming
