@@ -922,9 +922,15 @@ void FileOps::paste(const QString &folder) {
 // Saves the clipboard's picture in `folder` as a new file, never over one
 // that's there, and selects it. Undo moves it to the trash. The picture is
 // taken from the clipboard here, then encoded and written off the UI
-// thread, beside other work but never into a folder that work is moving.
+// thread, once this pane's other work is done, and never into a folder
+// other panes' work is moving.
 void FileOps::pasteImage(const QMimeData *data, const QString &type, const QString &folder) {
-    emit asked();
+    if (!idle())
+        return;
+    if (overlapsActiveWork({folder})) {
+        emit failed(tr("Try again once the work under way is done."));
+        return;
+    }
     const QByteArray given = data->hasFormat(type) ? data->data(type) : QByteArray();
     const QImage image = given.isEmpty() ? qvariant_cast<QImage>(data->imageData()) : QImage();
     const QString extension = given.isEmpty() ? QStringLiteral("png")
@@ -935,8 +941,9 @@ void FileOps::pasteImage(const QMimeData *data, const QString &type, const QStri
     struct Pasted {
         QString name, error;
     };
-    runBeside(
-        {folder},
+    // Shown as other work is, so a slow drive doesn't make it look ignored.
+    inBackground(
+        [](const Job &) { return tr("Pasting the image…"); },
         [given, image, extension, first, next, folder](Job &) {
             QByteArray bytes = given;
             if (bytes.isEmpty()) {

@@ -3201,8 +3201,10 @@ private slots:
         QVERIFY(ops.canPaste());
         QSignalSpy asked(&ops, &FileOps::asked);
         ops.paste(dir.path());
-        // Asking clears an earlier error; the file is written off the UI thread.
+        // Asking clears an earlier error; the file is written off the UI
+        // thread, said in the window as other work is.
         QCOMPARE(asked.count(), 1);
+        QCOMPARE(ops.busy(), QString("Pasting the image…"));
         QTRY_COMPARE(done.count(), 1);
         QCOMPARE(failed.count(), 0);
         QCOMPARE(done.last().at(1).toString(), QString("Pasted Image.png"));
