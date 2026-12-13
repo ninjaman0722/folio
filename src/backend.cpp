@@ -754,7 +754,7 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
         });
         names->setFuture(QtConcurrent::run(listing, [path, latest = m_describing, generation] {
             const auto cancelled = [&] { return *latest != generation; };
-            if (cancelled() || !QFileInfo(path).isFile() || NetworkMounts::contains(path))
+            if (cancelled() || NetworkMounts::contains(path) || !QFileInfo(path).isFile())
                 return qMakePair(QString(), false);
             bool ok = false;
             const QString text = Previewer::archiveNames(path, 500, &ok, cancelled);

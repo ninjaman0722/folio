@@ -4,6 +4,8 @@
 #include <QFile>
 #include <QSet>
 
+#include <algorithm>
+#include <climits>
 #include <fcntl.h>
 #include <mutex>
 #include <poll.h>
@@ -68,6 +70,53 @@ void reread(Table &t) {
     t.read = true;
 }
 
+// As many links as the kernel follows in one path before giving up (ELOOP).
+constexpr int maxLinks = 40;
+
+// Whether `path`, its links followed, ends up on a network mount. Each
+// part is checked against the table before its link (if any) is read, so
+// only links on local disks are read, and readlink() reads the link
+// itself, never what it points to. A chain too long to follow counts as
+// remote, since where it ends can't be told.
+bool reachesNetwork(const QList<Mount> &mounts, const QString &path) {
+    if (contains(mounts, path))
+        return true;
+    QStringList todo = QDir::cleanPath(path).split('/', Qt::SkipEmptyParts);
+    std::reverse(todo.begin(), todo.end());
+    // The part followed so far, with no links left in it; empty is the root.
+    QString done;
+    int links = 0;
+    while (!todo.isEmpty()) {
+        const QString part = todo.takeLast();
+        if (part == QLatin1String("."))
+            continue;
+        // Links are already gone from `done`, so going up is plain text.
+        if (part == QLatin1String("..")) {
+            done.truncate(qMax(0, done.lastIndexOf('/')));
+            continue;
+        }
+        const QString next = done + '/' + part;
+        if (contains(mounts, next))
+            return true;
+        char target[PATH_MAX];
+        const ssize_t n = ::readlink(QFile::encodeName(next).constData(), target, sizeof target);
+        if (n <= 0) {
+            done = next;
+            continue;
+        }
+        if (++links > maxLinks || n == ssize_t(sizeof target))
+            return true;
+        const QString to = QFile::decodeName(QByteArray(target, n));
+        // A relative target goes on from the link's own folder.
+        if (to.startsWith('/'))
+            done.clear();
+        const QStringList parts = to.split('/', Qt::SkipEmptyParts);
+        for (auto it = parts.crbegin(); it != parts.crend(); ++it)
+            todo << *it;
+    }
+    return false;
+}
+
 } // namespace
 
 bool isNetworkType(const QString &type) {
@@ -117,11 +166,16 @@ bool contains(const QList<Mount> &mounts, const QString &path) {
 bool contains(const QString &path) {
     if (!path.startsWith('/'))
         return false;
-    Table &t = table();
-    std::lock_guard lock(t.mutex);
-    if (stale(t))
-        reread(t);
-    return contains(t.mounts, path);
+    QList<Mount> mounts;
+    {
+        Table &t = table();
+        std::lock_guard lock(t.mutex);
+        if (stale(t))
+            reread(t);
+        mounts = t.mounts;
+    }
+    // Links are read outside the lock: a slow disk holds up this check alone.
+    return reachesNetwork(mounts, path);
 }
 
 void useTable(const QString &file) {

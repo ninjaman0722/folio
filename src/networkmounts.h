@@ -25,7 +25,9 @@ QList<Mount> parse(const QByteArray &mountInfo);
 // holding it decides, so a local disk mounted inside a share is local.
 bool contains(const QList<Mount> &mounts, const QString &path);
 // The same for this process's own mount table, read again only when the
-// kernel says it changed.
+// kernel says it changed, and for where `path` leads: a local link to a
+// file on a share is on the share. Links are followed only while the path
+// is still local, read from the link alone.
 bool contains(const QString &path);
 // Tests read a table of their own, read again on every check; empty goes
 // back to /proc/self/mountinfo.

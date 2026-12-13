@@ -3912,6 +3912,48 @@ private slots:
         NetworkMounts::useTable({});
         QVERIFY(!NetworkMounts::contains(dir.filePath("share/a.png")));
     }
+
+    // A local link to a file on a share leads to the share, however it gets
+    // there: links are followed through the table without reading the share.
+    void localLinksToNetworkFilesAreOnTheNetwork()
+    {
+        QTemporaryDir temp;
+        // The table names real folders, so the test works in one with no links in its path.
+        const QDir dir(QDir(temp.path()).canonicalPath());
+        QVERIFY(dir.mkpath("share/inner") && dir.mkpath("local/sub"));
+        write(dir.filePath("share/a.png"), "x");
+        write(dir.filePath("local/b.png"), "x");
+        write(dir.filePath("mountinfo"), "1 0 0:32 / / rw - ext4 /dev/sda1 rw\n2 1 0:40 / "
+                                             + dir.filePath("share").toUtf8() + " rw - nfs4 server:/export rw\n");
+        NetworkMounts::useTable(dir.filePath("mountinfo"));
+        const auto restore = qScopeGuard([] { NetworkMounts::useTable({}); });
+
+        const auto link = [&](const QString &target, const QString &name) {
+            return QFile::link(target, dir.filePath(name));
+        };
+        // Relative and absolute, to the file and to a link to it.
+        QVERIFY(link("share/a.png", "relative.png"));
+        QVERIFY(link(dir.filePath("share/a.png"), "absolute.png"));
+        QVERIFY(link("relative.png", "chained.png"));
+        QVERIFY(link("../../share/a.png", "local/sub/up.png"));
+        // A folder link in the middle of the path.
+        QVERIFY(link("share", "mounted"));
+        QVERIFY(link("../mounted/inner", "local/inner"));
+        // Links that never end.
+        QVERIFY(link("loop-b", "loop-a"));
+        QVERIFY(link("loop-a", "loop-b"));
+        for (const QString &remote : QStringList{"relative.png", "absolute.png", "chained.png", "local/sub/up.png",
+                                      "mounted/a.png", "mounted", "local/inner/c.png", "loop-a"})
+            QVERIFY2(NetworkMounts::contains(dir.filePath(remote)), qPrintable(remote));
+
+        // Links that stay on local disks stay local, even ones going nowhere.
+        QVERIFY(link("local/b.png", "near.png"));
+        QVERIFY(link("sub/../b.png", "local/back.png"));
+        QVERIFY(link("missing.png", "dangling.png"));
+        QVERIFY(link("local", "folder"));
+        for (const QString &local : QStringList{"near.png", "local/back.png", "dangling.png", "folder/b.png", "local/b.png"})
+            QVERIFY2(!NetworkMounts::contains(dir.filePath(local)), qPrintable(local));
+    }
 };
 
 QTEST_MAIN(PlacesDisksTests)
