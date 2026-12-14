@@ -315,13 +315,17 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
         p->job->bytes += current - p->counted;
         p->counted = current;
     };
-    // Whatever goes wrong, a file that was already there stays: GIO can fail
-    // on the source (unreadable, gone) before it ever answers EXISTS.
-    const bool wasThere = g_file_query_file_type(target, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, nullptr) != G_FILE_TYPE_UNKNOWN;
     GError *problem = nullptr;
     bool ok;
+    bool wasThere;
     {
+        // Stop reaches the look at the destination as well as the copy; a
+        // look cut short is followed by a copy that's cancelled before it
+        // starts, which removes nothing.
         const GioWatch watch(cancellable, job);
+        // Whatever goes wrong, a file that was already there stays: GIO can
+        // fail on the source (unreadable, gone) before it answers EXISTS.
+        wasThere = g_file_query_file_type(target, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable) != G_FILE_TYPE_UNKNOWN;
         ok = g_file_copy(source, target, G_FILE_COPY_NOFOLLOW_SYMLINKS, cancellable, onProgress, &progress, &problem);
     }
     // A copy that stopped partway goes, but never a file that was there:
