@@ -286,7 +286,10 @@ bool Backend::showHiddenDefault() {
 
 void Backend::setShowHidden(bool show) {
     m_folder.setShowHidden(show);
-    // Panes already open keep their own; the next one starts this way.
+    // Panes already open keep their own; the next one starts this way. Not
+    // from another app's Open or Save dialog, a peek for that one file.
+    if (m_choosing)
+        return;
     updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &, bool &) {
         settings.setValue("showHidden", show);
     });

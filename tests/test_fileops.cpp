@@ -3222,6 +3222,13 @@ private slots:
         QVERIFY(!Backend::showHiddenDefault());
         Backend d(home.path());
         QVERIFY(!d.folder()->showHidden());
+
+        // Ctrl+H in another app's Open or Save dialog is for that dialog.
+        Backend choosing(home.path());
+        choosing.setChoosing(true);
+        choosing.setShowHidden(true);
+        QVERIFY(choosing.folder()->showHidden());
+        QVERIFY(!Backend::showHiddenDefault());
     }
 
     void folderSortsAsTheCollatorCompares()
@@ -5906,6 +5913,8 @@ private slots:
         fm.ShowItems({QUrl::fromLocalFile(dir.filePath(".secret")).toString()}, {});
         QCOMPARE(opened().size(), 7);
         QVERIFY(windows.latest()->folder()->showHidden());
+        // ...for that window, not as the default for the next.
+        QVERIFY(!Backend::showHiddenDefault());
         QTRY_COMPARE(windows.latest()->folder()->selectedPaths(), QStringList{dir.filePath(".secret")});
 
         // Cold `--file-manager-service` startup exits non-zero without opening
