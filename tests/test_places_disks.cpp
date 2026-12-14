@@ -3947,11 +3947,15 @@ private slots:
         QVERIFY(dir.mkpath("share/deep/inner"));
         QVERIFY(link("deep/inner", "share/jump"));
         QVERIFY(link(dir.filePath("share/jump/../../photo.png"), "over.png"));
+        // A path given with `..` after a link, which goes up from where the
+        // link leads, not from the link.
+        QVERIFY(link("share/inner", "toinner"));
         // Links that never end.
         QVERIFY(link("loop-b", "loop-a"));
         QVERIFY(link("loop-a", "loop-b"));
         for (const QString &remote : QStringList{"relative.png", "absolute.png", "chained.png", "local/sub/up.png",
-                                      "mounted/a.png", "mounted", "local/inner/c.png", "loop-a", "over.png"})
+                                      "mounted/a.png", "mounted", "local/inner/c.png", "loop-a", "over.png",
+                                      "toinner/../a.png"})
             QVERIFY2(NetworkMounts::contains(dir.filePath(remote)), qPrintable(remote));
 
         // Links that stay on local disks stay local, even ones going nowhere.

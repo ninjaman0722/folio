@@ -83,7 +83,9 @@ constexpr int maxLinks = 40;
 bool reachesNetwork(const QList<Mount> &mounts, const QString &path) {
     if (contains(mounts, path))
         return true;
-    QStringList todo = QDir::cleanPath(path).split('/', Qt::SkipEmptyParts);
+    // Split as given: tidying `link/..` away as text first would skip the
+    // link, which may lead onto a share. The walk below takes `..` in order.
+    QStringList todo = path.split('/', Qt::SkipEmptyParts);
     std::reverse(todo.begin(), todo.end());
     // The part followed so far, with no links left in it; empty is the root.
     QString done;
