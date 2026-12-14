@@ -392,14 +392,19 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
             // these files, not other programs' writes to the drive.
             auto held = std::make_unique<QFile>();
             const int fd = ::fcntl(out.handle(), F_DUPFD_CLOEXEC, 0);
-            if (fd >= 0 && held->open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle))
+            if (fd >= 0 && held->open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
                 job->unwaitedFiles.push_back(std::move(held));
-            else if (fd >= 0)
-                ::close(fd);
+                job->unwaited += written;
+            } else {
+                if (fd >= 0)
+                    ::close(fd);
+                // Out of handles to hold it by: waited for now, on its own.
+                ok = ::fdatasync(out.handle()) == 0 || cantBeAsked(errno);
+            }
             // A batch of many tiny files is waited for before it holds too
             // many open.
             constexpr size_t mostHeld = 256;
-            if ((job->unwaited += written) >= piece || job->unwaitedFiles.size() >= mostHeld) {
+            if (ok && (job->unwaited >= piece || job->unwaitedFiles.size() >= mostHeld)) {
                 job->unwaited = 0;
                 for (const auto &file : job->unwaitedFiles) {
                     if (!ok || job->cancelled)
