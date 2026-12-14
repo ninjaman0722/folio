@@ -13,6 +13,7 @@
 #include <QLocale>
 #include <QMimeData>
 #include <QMimeDatabase>
+#include <QMutex>
 #include <QProcess>
 #include <QSet>
 #include <QStorageInfo>
@@ -258,6 +259,36 @@ static bool cantBeAsked(int error) {
     return error == EINVAL || error == ESPIPE || error == ENOSYS || error == EOPNOTSUPP;
 }
 
+// Whether files on these two drive numbers are on drives written to apart.
+// A btrfs subvolume (/home beside / on Omarchy) has a number of its own but
+// is on the same drive, which copy_file_range shares the blocks on; only a
+// drive named by its device (/dev/...) is known to be the same one. Asked
+// for each file, so the answer for a pair is kept.
+static bool anotherDrive(dev_t source, dev_t target, const QString &from, const QString &to) {
+    if (source == target)
+        return false;
+    static QMutex lock;
+    static QHash<QPair<quint64, quint64>, bool> known;
+    const QPair<quint64, quint64> pair(source, target);
+    {
+        const QMutexLocker locked(&lock);
+        if (const auto found = known.constFind(pair); found != known.constEnd())
+            return *found;
+    }
+    const QByteArray device = QStorageInfo(from).device();
+    const bool another = !device.startsWith('/') || device != QStorageInfo(to).device();
+    const QMutexLocker locked(&lock);
+    known.insert(pair, another);
+    return another;
+}
+
+bool FileOps::anotherDrive(const QString &from, const QString &to) {
+    struct stat source, target;
+    return ::stat(QFile::encodeName(from).constData(), &source) == 0
+           && ::stat(QFile::encodeName(to).constData(), &target) == 0
+           && ::anotherDrive(source.st_dev, target.st_dev, from, to);
+}
+
 // Copies a file a piece at a time, so a big one can be stopped partway (and
 // is then removed), counting what's copied. copy_file_range lets the kernel
 // do the copying, which on btrfs shares the blocks rather than copying them;
@@ -284,7 +315,7 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
     // then waits for them.
     struct stat sourceStat, targetStat;
     bool pushOut = ::fstat(in.handle(), &sourceStat) == 0 && ::fstat(out.handle(), &targetStat) == 0
-                   && sourceStat.st_dev != targetStat.st_dev;
+                   && (FileOps::everyDriveAnother || anotherDrive(sourceStat.st_dev, targetStat.st_dev, from, to));
     off64_t written = 0, pushed = 0, waited = 0;
     constexpr off64_t piece = 8 << 20;
     for (;;) {
@@ -345,18 +376,27 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
             waited = written;
         }
     }
+    // Stop pressed as the file ended stops it before the drive is waited for.
+    ok = ok && !(job && job->cancelled);
     // A big file's last pieces are waited for before the copy says it's
     // done. A small one is only started on its way: waiting for each of
-    // thousands would make the drive commit them one by one.
+    // thousands would make the drive commit them one by one. Once those
+    // started add up to a piece, the drive is waited for them all, so a
+    // folder of photos is counted as the drive takes it too.
     if (ok && pushOut && pushed > 0) {
         ok = ::fdatasync(out.handle()) == 0 || cantBeAsked(errno);
-        // Stop pressed while the drive caught up still stops a move before
-        // its original goes.
-        ok = ok && !(job && job->cancelled);
     } else if (ok && pushOut) {
         (void)::sync_file_range(out.handle(), 0, 0, SYNC_FILE_RANGE_WRITE);
+        if (job && (job->unwaited += written) >= piece) {
+            job->unwaited = 0;
+            ok = ::syncfs(out.handle()) == 0 || cantBeAsked(errno);
+        }
     }
-    if (job)
+    // Stop pressed while the drive caught up still stops a move before its
+    // original goes.
+    ok = ok && !(job && job->cancelled);
+    // What a failed copy wrote is removed, so it isn't counted.
+    if (job && ok)
         job->bytes += written - waited;
     // Some drives (FAT, FUSE/GVfs) keep no permissions or reject timestamp
     // updates; the copy is still kept.
