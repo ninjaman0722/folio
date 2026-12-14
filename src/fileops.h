@@ -251,6 +251,9 @@ public:
     // Has every rename go as on a drive that can't rename without
     // replacing (some network ones), for tests.
     static inline bool drivesRefuseNoReplace = false;
+    // Has a pasted picture written through GIO, as one onto a GVfs mount
+    // is, for tests.
+    static inline bool pastesThroughGio = false;
     static QMimeData *mimeDataFor(const QStringList &paths, bool cut);
     // The paths on the clipboard and whether they were cut.
     static QStringList pathsFrom(const QMimeData *data, bool *cut);

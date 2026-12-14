@@ -3291,6 +3291,62 @@ private slots:
         QVERIFY(!QFile::exists(dir.filePath("busy/Pasted Image.png")));
     }
 
+    void pasteWritesAPictureThroughGioOntoAGvfsMount()
+    {
+        // As onto an MTP phone, which takes a file only through GIO.
+        FileOps::pastesThroughGio = true;
+        const auto restore = qScopeGuard([] { FileOps::pastesThroughGio = false; });
+        QTemporaryDir dir;
+        write(dir.filePath("Pasted Image.png"), "there first");
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        FileOps ops;
+        QSignalSpy done(&ops, &FileOps::done);
+        QSignalSpy failed(&ops, &FileOps::failed);
+
+        // Under the next free name, never over what's there, a few pieces long.
+        QByteArray bytes(3 << 20, 'p');
+        bytes[0] = 'a';
+        bytes[bytes.size() - 1] = 'z';
+        auto *png = new QMimeData;
+        png->setData("image/png", bytes);
+        clipboard->setMimeData(png);
+        ops.paste(dir.path());
+        QTRY_COMPARE(done.count(), 1);
+        QCOMPARE(failed.count(), 0);
+        QCOMPARE(done.last().at(1).toString(), QString("Pasted Image 2.png"));
+        QFile pasted(dir.filePath("Pasted Image 2.png"));
+        QVERIFY(pasted.open(QIODevice::ReadOnly));
+        QCOMPARE(pasted.readAll(), bytes);
+        QFile first(dir.filePath("Pasted Image.png"));
+        QVERIFY(first.open(QIODevice::ReadOnly));
+        QCOMPARE(first.readAll(), QByteArray("there first"));
+
+        // Stopped, it leaves nothing behind and says so.
+        QSignalSpy notice(&ops, &FileOps::notice);
+        auto *big = new QMimeData;
+        big->setData("image/png", QByteArray(64 << 20, 'x'));
+        clipboard->setMimeData(big);
+        ops.paste(dir.path());
+        ops.cancel();
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QCOMPARE(notice.count(), 1);
+        QCOMPARE(notice.last().at(0).toString(), QString("Stopped pasting the image."));
+        QCOMPARE(done.count(), 1);
+        QVERIFY(!QFile::exists(dir.filePath("Pasted Image 3.png")));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files).size(), 2);
+
+        // A folder it can't write in says why.
+        QVERIFY(QDir(dir.path()).mkdir("locked"));
+        QVERIFY(QFile::setPermissions(dir.filePath("locked"), QFile::ReadOwner | QFile::ExeOwner));
+        auto *again = new QMimeData;
+        again->setData("image/png", "png");
+        clipboard->setMimeData(again);
+        ops.paste(dir.filePath("locked"));
+        QTRY_COMPARE(failed.count(), 1);
+        QVERIFY(failed.last().at(0).toString().startsWith("Couldn't paste the image: "));
+        QVERIFY(QDir(dir.filePath("locked")).isEmpty());
+    }
+
     void folderSortsAsTheCollatorCompares()
     {
         // Names that differ in case, accents, numbers and nothing at all,

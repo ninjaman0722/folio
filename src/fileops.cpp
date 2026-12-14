@@ -1,6 +1,7 @@
 #include "fileops.h"
 #include "disks.h"
 #include "foldermodel.h"
+#include "mounter.h"
 #include "notifications.h"
 #include "previewer.h"
 
@@ -29,9 +30,11 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <future>
 #include <optional>
 #include <poll.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 // GIO's headers use `signals` as a struct member, which Qt defines as a
@@ -267,6 +270,54 @@ static bool writeAll(int fd, const char *data, qint64 size) {
         size -= n;
     }
     return true;
+}
+
+// Makes `path` a new file holding `bytes` through GIO, as a GVfs mount
+// needs: an MTP phone refuses the writes a file opened through GVfs's
+// folder of mounts makes. Never over a file that's there (`taken` says so
+// instead), and stopped when asked; what it wrote of a stopped or failed
+// one goes.
+static bool createWithGio(const QByteArray &path, const QByteArray &bytes, FileOps::Job &job, bool *taken,
+                          QString *error) {
+    *taken = false;
+    GFile *file = g_file_new_for_path(path.constData());
+    GCancellable *cancellable = g_cancellable_new();
+    // Stop cancels from beside a write a quiet backend holds up.
+    std::promise<void> finished;
+    std::thread watch([&job, cancellable, ended = finished.get_future()] {
+        while (ended.wait_for(std::chrono::milliseconds(stopCheckMs)) == std::future_status::timeout) {
+            if (job.cancelled) {
+                g_cancellable_cancel(cancellable);
+                return;
+            }
+        }
+    });
+    GError *problem = nullptr;
+    GFileOutputStream *out = g_file_create(file, G_FILE_CREATE_NONE, cancellable, &problem);
+    bool ok = out;
+    for (qint64 at = 0; ok && at < bytes.size() && !job.cancelled; at += 1 << 20) {
+        const qint64 size = qMin<qint64>(1 << 20, bytes.size() - at);
+        ok = g_output_stream_write_all(G_OUTPUT_STREAM(out), bytes.constData() + at, size, nullptr, cancellable,
+                                       &problem);
+        job.bytes += size;
+    }
+    if (out) {
+        ok = g_output_stream_close(G_OUTPUT_STREAM(out), cancellable, ok ? &problem : nullptr) && ok && !job.cancelled;
+        g_object_unref(out);
+        if (!ok)
+            g_file_delete(file, nullptr, nullptr);
+    }
+    finished.set_value();
+    watch.join();
+    if (problem) {
+        *taken = g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_EXISTS);
+        if (!job.cancelled)
+            *error = QString::fromUtf8(problem->message);
+        g_error_free(problem);
+    }
+    g_object_unref(cancellable);
+    g_object_unref(file);
+    return ok;
 }
 
 // Copies a file a piece at a time, so a big one can be stopped partway (and
@@ -946,6 +997,8 @@ void FileOps::pasteImage(const QMimeData *data, const QString &type, const QStri
     inBackground(
         [](const Job &) { return tr("Pasting the image…"); },
         [given, image, extension, first, next, folder](Job &job) {
+            // Followed, so a link to a GVfs mount counts as one.
+            const bool gio = pastesThroughGio || QFileInfo(folder).canonicalFilePath().startsWith(Mounter::root() + '/');
             QByteArray bytes = given;
             if (bytes.isEmpty()) {
                 QBuffer buffer(&bytes);
@@ -960,6 +1013,17 @@ void FileOps::pasteImage(const QMimeData *data, const QString &type, const QStri
                     return Pasted{{}, {}, true};
                 const QString name = (n == 1 ? first : next.arg(n)) + '.' + extension;
                 const QByteArray path = QFile::encodeName(QDir(folder).filePath(name));
+                if (gio) {
+                    bool taken;
+                    QString error;
+                    if (createWithGio(path, bytes, job, &taken, &error))
+                        return Pasted{name, {}};
+                    if (taken)
+                        continue;
+                    if (job.cancelled)
+                        return Pasted{{}, {}, true};
+                    return Pasted{{}, tr("Couldn't paste the image: %1").arg(error)};
+                }
                 // O_EXCL: a name taken since, even by a dangling link, takes the next.
                 const int fd = ::open(path.constData(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
                 if (fd < 0 && errno == EEXIST)
