@@ -339,7 +339,7 @@ private slots:
         const QDateTime modified = QFileInfo(remote).lastModified();
         browsing.rememberFailure(remote, modified);
         QImage found;
-        QCOMPARE(browsing.loadCached(remote, 256, &found), Thumbnails::CacheLookup::Failed);
+        QCOMPARE(browsing.loadCached(remote, 256, &found), Thumbnails::CacheLookup::Miss);
         QVERIFY(browsing.load(remote, "image/png", 256).isNull());
         Thumbnails(dir.filePath("cache"), {dir.filePath("none")}).remember(made, remote, 128, modified);
         QCOMPARE(browsing.loadCached(remote, 256, &found), Thumbnails::CacheLookup::Hit);
@@ -357,6 +357,12 @@ private slots:
             QCOMPARE(texture->textureSize(), QSize(128, 64));
             delete tile;
         }
+        // The cache is taken by name alone: the file on the share isn't even
+        // looked at, so one gone (or a server not answering) changes nothing.
+        QVERIFY(QFile::rename(remote, remote + ".away"));
+        QCOMPARE(browsing.loadCached(remote, 256, &found), Thumbnails::CacheLookup::Hit);
+        QCOMPARE(browsing.load(remote, "image/png", 256).size(), QSize(128, 64));
+        QVERIFY(QFile::rename(remote + ".away", remote));
         // Where Folio may read the file, its own failure still stands.
         QVERIFY(previewing.load(remote, "image/png", 256).isNull());
 

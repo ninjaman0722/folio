@@ -630,6 +630,16 @@ private slots:
         QVERIFY(loaded.wait(3000));
         QTest::qWait(300);
         QCOMPARE(model.get(0).value("itemCount").toInt(), -1);
+
+        // Nor a link to a share's folder inside a local one, which counts.
+        QDir(dir.path()).mkpath("local/Here");
+        write(dir.filePath("local/Here/b.txt"), "x");
+        QVERIFY(QFile::link(dir.filePath("share/Photos"), dir.filePath("local/There")));
+        model.setPath(dir.filePath("local"));
+        QVERIFY(loaded.wait(3000));
+        QTRY_COMPARE(model.get(model.indexOf("Here")).value("itemCount").toInt(), 1);
+        QTest::qWait(300);
+        QCOMPARE(model.get(model.indexOf("There")).value("itemCount").toInt(), -1);
     }
 
     void folderModelStreamsSmallFolderCountsAheadOfLargeFolders()

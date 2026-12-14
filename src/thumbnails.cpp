@@ -425,6 +425,17 @@ Thumbnails::CacheLookup Thumbnails::probeCache(const QString &path, int size, bo
                                                QImage *imageOut, QDateTime *modifiedOut) const {
     const QString key = cacheKey(path);
     const QString cachedFile = cachePath(key, size);
+    // A file Folio may not read is never looked at either, not even its
+    // date: the cache is taken by name alone, as it is. Its picture may be
+    // older than the file; the preview, which reads it, makes it anew.
+    if (!mayRead(path)) {
+        if (QImage image(cachedFile); !image.isNull()) {
+            if (imageOut)
+                *imageOut = std::move(image);
+            return CacheLookup::Hit;
+        }
+        return CacheLookup::Miss;
+    }
     bool hasCached = false;
     if (localOnly) {
         hasCached = QFileInfo::exists(cachedFile);
@@ -454,10 +465,9 @@ Thumbnails::CacheLookup Thumbnails::probeCache(const QString &path, int size, bo
 
 Thumbnails::CacheLookup Thumbnails::loadCached(const QString &path, int size, QImage *imageOut) const {
     const CacheLookup probe = probeCache(path, size, true, imageOut);
-    // On a network mount the cache is all there is, so a failure marked
-    // before doesn't hide a thumbnail another app made since at some other
-    // size.
-    if (probe != CacheLookup::Failed || mayRead(path))
+    // On a network mount the cache is all there is, so a thumbnail another
+    // app made at some other size is taken too.
+    if (probe == CacheLookup::Hit || mayRead(path))
         return probe;
     QImage cached = cachedUpTo(path, bucketPixels(bucketFor(size)));
     if (cached.isNull())
