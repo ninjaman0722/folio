@@ -76,6 +76,11 @@ ApplicationWindow {
                 // Let go of it only once focused: an empty search stays open
                 // for as long as it's held here.
                 const target = helpReturn
+                // Unless something opened meanwhile (a dialog) has taken it.
+                if (activeFocusItem && activeFocusItem !== help && activeFocusItem !== help.item) {
+                    helpReturn = null
+                    return
+                }
                 if (target && target.visible && target.enabled)
                     target.forceActiveFocus()
                 else
