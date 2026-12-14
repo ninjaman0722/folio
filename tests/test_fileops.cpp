@@ -3222,6 +3222,22 @@ private slots:
         QVERIFY(!FileOps::copyRecursively(dir.filePath("big.bin"), dir.filePath("there.bin"), &error, false, &stopped));
         QVERIFY(there.seek(0));
         QCOMPARE(there.readAll(), QByteArray("mine"));
+        // Nor when the source can't be read, or is gone, before GIO gets as
+        // far as asking whether the name is taken.
+        write(dir.filePath("locked.bin"), "secret");
+        QVERIFY(QFile::setPermissions(dir.filePath("locked.bin"), QFileDevice::Permissions()));
+        // (Read afresh: `there` open would still read a file taken away.)
+        const auto stillMine = [&] {
+            QFile again(dir.filePath("there.bin"));
+            return again.open(QIODevice::ReadOnly) && again.readAll() == "mine";
+        };
+        if (!QFile(dir.filePath("locked.bin")).open(QIODevice::ReadOnly)) {
+            QVERIFY(!FileOps::copyRecursively(dir.filePath("locked.bin"), dir.filePath("there.bin"), &error));
+            QVERIFY(stillMine());
+        }
+        QFile::setPermissions(dir.filePath("locked.bin"), QFile::ReadOwner | QFile::WriteOwner);
+        QVERIFY(!FileOps::copyRecursively(dir.filePath("gone.bin"), dir.filePath("there.bin"), &error));
+        QVERIFY(stillMine());
 
         // Watching for Stop holds up no copy: a folder of small files goes
         // as fast as GIO takes them, not one Stop check apart.

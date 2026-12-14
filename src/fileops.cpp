@@ -315,6 +315,9 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
         p->job->bytes += current - p->counted;
         p->counted = current;
     };
+    // Whatever goes wrong, a file that was already there stays: GIO can fail
+    // on the source (unreadable, gone) before it ever answers EXISTS.
+    const bool wasThere = g_file_query_file_type(target, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, nullptr) != G_FILE_TYPE_UNKNOWN;
     GError *problem = nullptr;
     bool ok;
     {
@@ -327,7 +330,7 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
     // setting the time, waits a few seconds at most on a backend gone quiet.
     constexpr int tidyMs = 5000;
     const bool stoppedFirst = problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_CANCELLED) && !progress.started;
-    if (!ok && !stoppedFirst && !(problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_EXISTS))) {
+    if (!ok && !wasThere && !stoppedFirst && !(problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_EXISTS))) {
         GCancellable *tidy = g_cancellable_new();
         {
             const GioWatch watch(tidy, nullptr, tidyMs);
@@ -353,7 +356,12 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
 }
 
 static bool onGvfs(const QString &path) {
-    return path.startsWith(Mounter::root() + '/');
+    const QString root = Mounter::root() + '/';
+    if (path.startsWith(root))
+        return true;
+    // Reached through a link to the mount, its folder resolves there.
+    const QString folder = QFileInfo(QFileInfo(path).path()).canonicalFilePath();
+    return !folder.isEmpty() && (folder + '/').startsWith(root);
 }
 
 // Copies a file a piece at a time, so a big one can be stopped partway (and
