@@ -730,8 +730,13 @@ private slots:
         write(b, "two");
         // Hours apart, so the order by date can't tie on a coarse clock.
         const QDateTime past = QDateTime::currentDateTimeUtc().addDays(-2);
-        QFile(a).setFileTime(past, QFileDevice::FileModificationTime);
-        QFile(b).setFileTime(past.addSecs(3600), QFileDevice::FileModificationTime);
+        // Set on an open file only: QFile can't set the time of a closed one.
+        const auto age = [](const QString &path, const QDateTime &when) {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) && file.setFileTime(when, QFileDevice::FileModificationTime);
+        };
+        QVERIFY(age(a, past));
+        QVERIFY(age(b, past.addSecs(3600)));
 
         FolderModel model;
         QSignalSpy loaded(&model, &FolderModel::loaded);

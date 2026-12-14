@@ -2637,6 +2637,8 @@ void FolderModel::readWrites() {
     alignas(struct inotify_event) char buffer[4096];
     for (;;) {
         const ssize_t got = ::read(m_writes, buffer, sizeof buffer);
+        if (got < 0 && errno == EINTR)
+            continue;
         if (got <= 0)
             break;
         for (ssize_t at = 0; at < got;) {
