@@ -387,9 +387,27 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
         ok = ::fdatasync(out.handle()) == 0 || cantBeAsked(errno);
     } else if (ok && pushOut) {
         (void)::sync_file_range(out.handle(), 0, 0, SYNC_FILE_RANGE_WRITE);
-        if (job && (job->unwaited += written) >= piece) {
-            job->unwaited = 0;
-            ok = ::syncfs(out.handle()) == 0 || cantBeAsked(errno);
+        if (job) {
+            // Kept open to be waited for with the rest of its batch: only
+            // these files, not other programs' writes to the drive.
+            auto held = std::make_unique<QFile>();
+            const int fd = ::fcntl(out.handle(), F_DUPFD_CLOEXEC, 0);
+            if (fd >= 0 && held->open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle))
+                job->unwaitedFiles.push_back(std::move(held));
+            else if (fd >= 0)
+                ::close(fd);
+            // A batch of many tiny files is waited for before it holds too
+            // many open.
+            constexpr size_t mostHeld = 256;
+            if ((job->unwaited += written) >= piece || job->unwaitedFiles.size() >= mostHeld) {
+                job->unwaited = 0;
+                for (const auto &file : job->unwaitedFiles) {
+                    if (!ok || job->cancelled)
+                        break;
+                    ok = ::fdatasync(file->handle()) == 0 || cantBeAsked(errno);
+                }
+                job->unwaitedFiles.clear();
+            }
         }
     }
     // Stop pressed while the drive caught up still stops a move before its

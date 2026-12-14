@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QEventLoopLocker>
+#include <QFile>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
@@ -63,8 +64,10 @@ public:
         // folders before copying starts, 0 when not measured in bytes).
         std::atomic<qint64> bytes = 0, totalBytes = 0;
         // Bytes of small files copied to another drive and not yet waited
-        // for there; the worker's own.
+        // for there, and those files, held open to wait for them alone;
+        // the worker's own.
         qint64 unwaited = 0;
+        std::vector<std::unique_ptr<QFile>> unwaitedFiles;
         // A single folder counts what's in it as its items, set by the
         // worker once it has listed it.
         QString countIn;

@@ -3221,14 +3221,27 @@ private slots:
             write(from.filePath(name), data);
         QVERIFY2(FileOps::copyRecursively(from.filePath("a.jpg"), to.filePath("a.jpg"), &error, false, &job), qPrintable(error));
         QCOMPARE(job.unwaited, qint64(3 << 20));
+        QCOMPARE(job.unwaitedFiles.size(), size_t(1));
         QVERIFY2(FileOps::copyRecursively(from.filePath("b.jpg"), to.filePath("b.jpg"), &error, false, &job), qPrintable(error));
         QCOMPARE(job.unwaited, qint64(6 << 20));
+        QCOMPARE(job.unwaitedFiles.size(), size_t(2));
         QVERIFY2(FileOps::copyRecursively(from.filePath("c.jpg"), to.filePath("c.jpg"), &error, false, &job), qPrintable(error));
         QCOMPARE(job.unwaited, qint64(0));
+        // Waited for the batch's own files, which are then let go.
+        QCOMPARE(job.unwaitedFiles.size(), size_t(0));
         QVERIFY2(FileOps::copyRecursively(from.filePath("d.jpg"), to.filePath("d.jpg"), &error, false, &job), qPrintable(error));
         QCOMPARE(job.unwaited, qint64(3 << 20));
         QCOMPARE(job.bytes.load(), qint64(12 << 20));
         QCOMPARE(contents(to.filePath("c.jpg")), data);
+
+        // Many tiny files are waited for before too many are held open.
+        FileOps::Job tiny;
+        QVERIFY(QDir(from.path()).mkdir("tiny"));
+        for (int i = 0; i < 256; ++i)
+            write(from.filePath(QString("tiny/%1").arg(i)), "x");
+        QVERIFY2(FileOps::copyRecursively(from.filePath("tiny"), to.filePath("tiny"), &error, false, &tiny), qPrintable(error));
+        QCOMPARE(tiny.unwaitedFiles.size(), size_t(0));
+        QCOMPARE(tiny.unwaited, qint64(0));
     }
 
     void copyToAnotherDriveStoppedCountsNothing()
