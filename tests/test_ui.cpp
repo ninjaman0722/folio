@@ -5690,6 +5690,20 @@ private slots:
         auto *typed = qobject_cast<QQuickItem *>(f.window->activeFocusItem());
         QVERIFY(typed);
         QCOMPARE(typed->property("text").toString(), QStringLiteral("/tm"));
+
+        // An empty search, just opened with /, is still open when they close.
+        QTest::keyClick(f.window, Qt::Key_Escape);
+        QTRY_VERIFY(!f.pane->property("editingPath").toBool());
+        f.pane->forceActiveFocus();
+        QTest::keyClick(f.window, Qt::Key_Slash);
+        QTRY_VERIFY(f.window->activeFocusItem() && f.window->activeFocusItem()->inherits("QQuickTextInput"));
+        QQuickItem *search = f.window->activeFocusItem();
+        QTest::keyClick(f.window, Qt::Key_F1);
+        QTRY_VERIFY(f.window->property("helpVisible").toBool());
+        QTest::keyClick(f.window, Qt::Key_F1);
+        QTRY_VERIFY(!f.window->property("helpVisible").toBool());
+        QTRY_COMPARE(f.window->activeFocusItem(), search);
+        QVERIFY(search->isVisible());
     }
 
     void sortSaidStaysInsideANarrowPane()

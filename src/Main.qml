@@ -67,12 +67,21 @@ ApplicationWindow {
             helpReturn = activeFocusItem
             if (help.item)
                 help.item.forceActiveFocus()
-        } else if (helpReturn && helpReturn.visible && helpReturn.enabled) {
-            helpReturn.forceActiveFocus()
-            helpReturn = null
         } else {
-            helpReturn = null
-            activePane.focusView()
+            // Once what the shortcuts held up (a chooser's bar) is enabled
+            // again.
+            Qt.callLater(() => {
+                if (helpVisible)
+                    return
+                // Let go of it only once focused: an empty search stays open
+                // for as long as it's held here.
+                const target = helpReturn
+                if (target && target.visible && target.enabled)
+                    target.forceActiveFocus()
+                else
+                    activePane.focusView()
+                helpReturn = null
+            })
         }
     }
     // Columns on a first launch; after that, whichever view was used last.

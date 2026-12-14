@@ -37,7 +37,8 @@ Rectangle {
     // /: search this folder and every folder below it, as you type. The
     // results replace the folder until Escape, or until going elsewhere.
     readonly property bool searching: backend.folder.query.length > 0 || backend.folder.narrow.length > 0 || searchFocused
-    readonly property bool searchFocused: searchField.activeFocus
+    // Lent to the shortcuts (F1), an empty search stays open for its return.
+    readonly property bool searchFocused: searchField.activeFocus || (!!Window.window && Window.window.helpReturn === searchField)
     // Whether the field narrows this folder to what's typed, rather than
     // searching every folder below it.
     property bool narrowing: false
