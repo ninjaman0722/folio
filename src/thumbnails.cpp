@@ -331,6 +331,9 @@ QImage Thumbnails::sharp(const QString &path, const QString &mime, int pixels, b
     *fresh = false;
     if (stop && stop())
         return {};
+    // Not even a stat on a share: only what's in the cache.
+    if (!mayRead(path))
+        return cachedUpTo(path, pixels);
     const QFileInfo info(path);
     if (!info.isFile())
         return {};
@@ -340,8 +343,6 @@ QImage Thumbnails::sharp(const QString &path, const QString &mime, int pixels, b
         return cached;
     if (stop && stop())
         return {};
-    if (!mayRead(path))
-        return cachedUpTo(path, pixels);
     QImageReader reader(path);
     reader.setAutoTransform(true);
     if (!reader.canRead())
@@ -473,6 +474,11 @@ QImage Thumbnails::loadNow(const QString &path, const QString &mime, int size, b
     if (stop && stop())
         return {};
     QImage cached;
+    // On a share the cache is looked up by name alone, as loadCached does:
+    // checking it against the file would stat the file.
+    if (!mayRead(path))
+        return probeCache(path, size, true, &cached) == CacheLookup::Hit ? cached
+                                                                         : cachedUpTo(path, bucketPixels(bucketFor(size)));
     const CacheLookup probe = probeCache(path, size, false, &cached, modifiedOut);
     if (probe == CacheLookup::Hit)
         return cached;
@@ -874,6 +880,9 @@ QQuickImageResponse *ThumbnailProvider::requestImageResponse(const QString &id, 
             const QImage thumbnail = thumbnails->cached(path);
             if (thumbnail.isNull())
                 return QImage();
+            // The picture's own size isn't read from a share.
+            if (!thumbnails->mayRead(path))
+                return thumbnail;
             QImageReader reader(path);
             QSize original = reader.size();
             if (reader.transformation().testFlag(QImageIOHandler::TransformationRotate90))
