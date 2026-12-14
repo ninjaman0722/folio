@@ -24,10 +24,11 @@ Item {
     // Whether the window's Tab has stopped here.
     readonly property bool hasKeyboard: nameField.activeFocus || newFolderButton.activeFocus || cancelButton.activeFocus
                                         || answerButton.activeFocus
-    // Saving, or picking a folder, the folder wanted may not exist yet. Not
-    // in the trash or a plugin's view, as the pane's own New Folder isn't.
+    // Saving, or picking a folder, the folder wanted may not exist yet. Only
+    // in a real folder (not Recents, the trash or a plugin's view), as the
+    // pane's own New Folder.
     readonly property bool makesFolders: chooser.mode !== "open"
-    readonly property bool canMakeFolder: !!pane && !pane.inTrash && !pane.inView
+    readonly property bool canMakeFolder: !!pane && pane.paneBackend.path.startsWith("/") && !pane.inTrash
     // Something else in the window is asking a question: the bar waits
     // for it, rather than answering the app from under it.
     readonly property bool waiting: asking || (!!pane && pane.asking) || (!!host && host.helpVisible)
@@ -151,7 +152,7 @@ Item {
     // file and needing a folder for it go together.
     Shortcut {
         sequence: "Ctrl+Shift+N"
-        enabled: root.makesFolders && root.canMakeFolder && nameField.activeFocus && !root.waiting
+        enabled: root.makesFolders && root.canMakeFolder && root.hasKeyboard && !root.waiting
         onActivated: root.newFolder()
     }
 
@@ -179,6 +180,10 @@ Item {
                 enabled: root.canMakeFolder
                 text: qsTr("New Folder")
                 onClicked: root.newFolder()
+                // Wayland sends Shift+Tab as Backtab with no Shift, which the
+                // window's Shift+Backtab doesn't take.
+                Keys.onTabPressed: root.host.moveKeyboard(1)
+                Keys.onBacktabPressed: root.host.moveKeyboard(-1)
             }
             PlainField {
                 id: nameField

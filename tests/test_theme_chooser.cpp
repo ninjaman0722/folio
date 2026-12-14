@@ -1227,6 +1227,19 @@ private slots:
         QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem()->property("text").toString() == "Choose");
         QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
         QTRY_COMPARE(window->activeFocusItem(), newFolderButton(window));
+        // Ctrl+Shift+N works from the buttons too, with no name field here.
+        QTest::keyClick(window, Qt::Key_N, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(naming(window, "Untitled Folder 2"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!naming(window, "Untitled Folder 2"));
+        // Shift+Tab as Wayland sends it, Backtab with no Shift, leaves the bar.
+        newFolderButton(window)->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Backtab);
+        QTRY_VERIFY(window->activeFocusItem() && window->activeFocusItem() != newFolderButton(window)
+                    && window->activeFocusItem()->property("text").toString() != "Choose");
+        // Not in Recents, where no folder can be made.
+        qmlContext(window)->contextProperty("backend").value<Backend *>()->navigate("recent:");
+        QTRY_VERIFY(!newFolderButton(window)->isEnabled());
         close(window);
 
         // Opening files doesn't: there, nothing is made.
