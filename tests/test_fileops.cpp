@@ -924,6 +924,35 @@ private slots:
         QCOMPARE(file.write(" grows"), 6);
         file.close();
         QTRY_COMPARE(size(), 17);
+        write(dir.filePath("open/new.txt"), "new");
+        QTRY_VERIFY(model.indexOfPath(dir.filePath("open/new.txt")) >= 0);
+    }
+
+    void folderModelRefreshesFilesAfterMissingFolderReturns()
+    {
+        QTemporaryDir dir;
+        QDir root(dir.path());
+        QVERIFY(root.mkdir("open"));
+        QVERIFY(root.mkdir("replacement"));
+        const QString path = dir.filePath("open/report.txt");
+        write(path, "old");
+        write(dir.filePath("replacement/report.txt"), "replacement");
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.filePath("open"));
+        QVERIFY(loaded.wait(3000));
+
+        QVERIFY(root.rename("open", "away"));
+        QTRY_VERIFY(!model.error().isEmpty());
+        QVERIFY(root.rename("replacement", "open"));
+        model.reload();
+        const auto size = [&] { return model.get(model.indexOfPath(path)).value("size", -1).toLongLong(); };
+        QTRY_COMPARE(size(), 11);
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::Append));
+        QCOMPARE(file.write(" grows"), 6);
+        file.close();
+        QTRY_COMPARE(size(), 17);
     }
 
     void folderModelRefreshesFilesNamedLikeAByteOrderMark()

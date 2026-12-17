@@ -1968,9 +1968,17 @@ void FolderModel::reload() {
     if (m_path.isEmpty())
         return;
     const auto rewatch = std::exchange(m_rewatchWrites, {});
-    for (const QString &folder : rewatch)
-        if (folder == m_path || m_expanded.contains(folder))
-            watchWrites(folder);
+    for (const QString &folder : rewatch) {
+        if (folder != m_path && !m_expanded.contains(folder))
+            continue;
+        if (watchWrites(folder)) {
+            m_watcher.removePath(folder);
+            m_watcher.addPath(folder);
+        } else {
+            // A later reload can find a replacement that didn't exist yet.
+            m_rewatchWrites.insert(folder);
+        }
+    }
     m_opening.clear();
     const quint64 generation = ++m_generation;
     *m_latest = generation;
@@ -2602,11 +2610,11 @@ void FolderModel::collapseAll() {
     pruneSelection();
 }
 
-void FolderModel::watchWrites(const QString &folder) {
+bool FolderModel::watchWrites(const QString &folder) {
     if (m_writes < 0) {
         m_writes = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (m_writes < 0)
-            return;
+            return false;
         m_writesNotifier = new QSocketNotifier(m_writes, QSocketNotifier::Read);
         connect(m_writesNotifier, &QSocketNotifier::activated, this, &FolderModel::readWrites);
     }
@@ -2615,13 +2623,14 @@ void FolderModel::watchWrites(const QString &folder) {
                                        IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO | IN_MOVE_SELF
                                            | IN_ONLYDIR | IN_EXCL_UNLINK);
     if (wd < 0)
-        return;
+        return false;
     unwatchWrites(folder, wd);
     // The same folder open under two paths (itself and a link to it) shares
     // one watch, and each path has rows of its own to refresh.
     QStringList &paths = m_writeWatches[wd];
     if (!paths.contains(folder))
         paths.append(folder);
+    return true;
 }
 
 void FolderModel::unwatchWrites(const QString &folder, int keep) {
@@ -2649,6 +2658,15 @@ void FolderModel::unwatchAllWrites() {
 }
 
 void FolderModel::readWrites() {
+    const auto rewatch = [this](const QString &folder) {
+        m_rewatchWrites.insert(folder);
+        const QString prefix = folder.endsWith(QLatin1Char('/')) ? folder : folder + QLatin1Char('/');
+        for (const QString &expanded : std::as_const(m_expanded))
+            if (expanded.startsWith(prefix))
+                m_rewatchWrites.insert(expanded);
+        if (!m_debounce.isActive())
+            m_debounce.start();
+    };
     alignas(struct inotify_event) char buffer[4096];
     for (;;) {
         const ssize_t got = ::read(m_writes, buffer, sizeof buffer);
@@ -2666,7 +2684,7 @@ void FolderModel::readWrites() {
                 const QStringList folders = event->mask & IN_IGNORED
                     ? m_writeWatches.take(event->wd) : m_writeWatches.value(event->wd);
                 for (const QString &folder : folders)
-                    m_rewatchWrites.insert(folder);
+                    rewatch(folder);
             } else if (event->len > 0) {
                 const auto folders = m_writeWatches.constFind(event->wd);
                 if (folders == m_writeWatches.cend())
@@ -2680,10 +2698,8 @@ void FolderModel::readWrites() {
                     const QString path = (folder.endsWith(QLatin1Char('/')) ? folder : folder + QLatin1Char('/')) + name;
                     if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
                         // A replaced directory or link can leave its old inode watched.
-                        const QString prefix = path + QLatin1Char('/');
-                        for (const QString &expanded : std::as_const(m_expanded))
-                            if (expanded == path || expanded.startsWith(prefix))
-                                m_rewatchWrites.insert(expanded);
+                        if (m_expanded.contains(path))
+                            rewatch(path);
                     } else if (!(event->mask & IN_ISDIR)) {
                         m_written.insert(path);
                     }
@@ -2691,8 +2707,6 @@ void FolderModel::readWrites() {
             }
         }
     }
-    if (!m_rewatchWrites.isEmpty() && !m_debounce.isActive())
-        m_debounce.start();
     if (!m_written.isEmpty() && !m_writeSettle.isActive())
         m_writeSettle.start();
 }
