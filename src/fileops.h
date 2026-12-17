@@ -66,8 +66,13 @@ public:
         // Bytes of small files copied to another drive and not yet waited
         // for there, and those files, held open to wait for them alone;
         // the worker's own.
+        struct PendingCopy {
+            std::unique_ptr<QFile> file;
+            QString name;
+            qint64 bytes;
+        };
         qint64 unwaited = 0;
-        std::vector<std::unique_ptr<QFile>> unwaitedFiles;
+        std::vector<PendingCopy> unwaitedFiles;
         // A single folder counts what's in it as its items, set by the
         // worker once it has listed it.
         QString countIn;

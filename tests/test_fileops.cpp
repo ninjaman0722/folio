@@ -3222,6 +3222,7 @@ private slots:
         QVERIFY2(FileOps::copyRecursively(from.filePath("a.jpg"), to.filePath("a.jpg"), &error, false, &job), qPrintable(error));
         QCOMPARE(job.unwaited, qint64(3 << 20));
         QCOMPARE(job.unwaitedFiles.size(), size_t(1));
+        QCOMPARE(job.bytes.load(), 0);
         QVERIFY2(FileOps::copyRecursively(from.filePath("b.jpg"), to.filePath("b.jpg"), &error, false, &job), qPrintable(error));
         QCOMPARE(job.unwaited, qint64(6 << 20));
         QCOMPARE(job.unwaitedFiles.size(), size_t(2));
@@ -3231,7 +3232,7 @@ private slots:
         QCOMPARE(job.unwaitedFiles.size(), size_t(0));
         QVERIFY2(FileOps::copyRecursively(from.filePath("d.jpg"), to.filePath("d.jpg"), &error, false, &job), qPrintable(error));
         QCOMPARE(job.unwaited, qint64(3 << 20));
-        QCOMPARE(job.bytes.load(), qint64(12 << 20));
+        QCOMPARE(job.bytes.load(), qint64(9 << 20));
         QCOMPARE(contents(to.filePath("c.jpg")), data);
 
         // Many tiny files are waited for before too many are held open.
@@ -3242,6 +3243,37 @@ private slots:
         QVERIFY2(FileOps::copyRecursively(from.filePath("tiny"), to.filePath("tiny"), &error, false, &tiny), qPrintable(error));
         QCOMPARE(tiny.unwaitedFiles.size(), size_t(0));
         QCOMPARE(tiny.unwaited, qint64(0));
+    }
+
+    void copyToAnotherDriveWaitsForTheLastSmallFiles()
+    {
+        FileOps::everyDriveAnother = true;
+        const auto reset = qScopeGuard([] { FileOps::everyDriveAnother = false; });
+        QTemporaryDir from, to;
+        write(from.filePath("small"), "copied");
+        FileOps::Job job;
+        QString error;
+        QCOMPARE(FileOps::transfer({from.filePath("small")}, to.path(), FileOps::Copy, &error, {}, &job),
+                 QStringList({"small"}));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(job.unwaitedFiles.empty());
+        QCOMPARE(job.bytes.load(), 6);
+        QCOMPARE(contents(to.filePath("small")), QByteArray("copied"));
+    }
+
+    void moveToAnotherDriveDoesNotDeferSmallWrites()
+    {
+        FileOps::everyDriveAnother = true;
+        const auto reset = qScopeGuard([] { FileOps::everyDriveAnother = false; });
+        QTemporaryDir from, to;
+        write(from.filePath("small"), "moved");
+        FileOps::Job job;
+        QString error;
+        QVERIFY2(FileOps::copyRecursively(from.filePath("small"), to.filePath("small"), &error, true, &job),
+                 qPrintable(error));
+        QVERIFY(job.unwaitedFiles.empty());
+        QVERIFY(!QFile::exists(from.filePath("small")));
+        QCOMPARE(contents(to.filePath("small")), QByteArray("moved"));
     }
 
     void copyToAnotherDriveStoppedCountsNothing()
@@ -3788,13 +3820,15 @@ private slots:
         });
         QVERIFY(QTest::qWaitFor([&] { return (writer = open(pipe.constData(), O_WRONLY | O_NONBLOCK)) >= 0; }));
         QCOMPARE(::write(writer, "partial", 7), 7);
-        QTRY_VERIFY(job.bytes >= 8);
+        QTRY_COMPARE(QFileInfo(other->filePath("box/pipe")).size(), 7);
+        QCOMPARE(job.bytes.load(), 1);
         job.cancelled = true;
         QCOMPARE(::write(writer, "more", 4), 4);
         close(std::exchange(writer, -1));
         // What arrived is the only copy of a.txt now, so it's shown.
         QCOMPARE(moved.result(), QStringList({"box"}));
         QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(job.bytes.load(), 1);
         // A single folder counts what's in it.
         QCOMPARE(job.total.load(), 3);
         QCOMPARE(job.done.load(), 1);
