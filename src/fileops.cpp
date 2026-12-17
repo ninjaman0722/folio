@@ -290,11 +290,8 @@ private:
     std::thread m_thread;
 };
 
-// GVfs's folder of mounts can't take every copy the way a drive does: an MTP
-// phone (or a game console's MTP responder) only takes a file sent whole, in
-// one go, and refuses the writes a copy makes through it. So a copy to or
-// from there is handed to GIO, which sends it to the mount's backend itself,
-// as `gio copy` does. Never over what's there, and stopped when asked.
+// MTP devices can require a whole-file transfer. GIO hands the file to the
+// mount's backend, as `gio copy` does.
 static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified) {
     if (job && job->cancelled)
         return false;
@@ -304,68 +301,49 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
     struct Progress {
         FileOps::Job *job;
         goffset counted = 0;
-        // Whether GIO got as far as writing the copy.
-        bool started = false;
     } progress{job};
     const auto onProgress = [](goffset current, goffset, gpointer data) {
         auto *p = static_cast<Progress *>(data);
-        p->started = true;
         if (!p->job)
             return;
         p->job->bytes += current - p->counted;
         p->counted = current;
     };
-    GError *problem = nullptr;
+    // GIO owns the copy. After an error it cannot say who created the destination.
+    const auto flags = GFileCopyFlags(G_FILE_COPY_NOFOLLOW_SYMLINKS
+                                     | (modified ? 0 : G_FILE_COPY_TARGET_DEFAULT_MODIFIED_TIME));
     bool ok;
-    bool wasThere;
     {
-        // Stop reaches the look at the destination as well as the copy; a
-        // look cut short is followed by a copy that's cancelled before it
-        // starts, which removes nothing.
         const GioWatch watch(cancellable, job);
-        // Whatever goes wrong, a file that was already there stays: GIO can
-        // fail on the source (unreadable, gone) before it answers EXISTS.
-        wasThere = g_file_query_file_type(target, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable) != G_FILE_TYPE_UNKNOWN;
-        ok = g_file_copy(source, target, G_FILE_COPY_NOFOLLOW_SYMLINKS, cancellable, onProgress, &progress, &problem);
+        ok = g_file_copy(source, target, flags, cancellable, onProgress, &progress, nullptr);
     }
-    // A copy that stopped partway goes, but never a file that was there:
-    // GIO answers EXISTS rather than write over one, and a Stop that lands
-    // before it began writing finds the name as it was. Tidying up, or
-    // setting the time, waits a few seconds at most on a backend gone quiet.
-    constexpr int tidyMs = 5000;
-    const bool stoppedFirst = problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_CANCELLED) && !progress.started;
-    if (!ok && !wasThere && !stoppedFirst && !(problem && g_error_matches(problem, G_IO_ERROR, G_IO_ERROR_EXISTS))) {
-        GCancellable *tidy = g_cancellable_new();
-        {
-            const GioWatch watch(tidy, nullptr, tidyMs);
-            g_file_delete(target, tidy, nullptr);
-        }
-        g_object_unref(tidy);
-    }
-    if (ok && modified) {
-        GCancellable *tidy = g_cancellable_new();
-        {
-            const GioWatch watch(tidy, nullptr, tidyMs);
-            (void)g_file_set_attribute_uint64(target, G_FILE_ATTRIBUTE_TIME_MODIFIED, modified->tv_sec,
-                                              G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, tidy, nullptr);
-        }
-        g_object_unref(tidy);
-    }
-    if (problem)
-        g_error_free(problem);
     g_object_unref(cancellable);
+    if (ok && modified) {
+        GCancellable *settingTime = g_cancellable_new();
+        {
+            const GioWatch watch(settingTime, nullptr, 5000);
+            GFileInfo *time = g_file_info_new();
+            g_file_info_set_attribute_uint64(time, G_FILE_ATTRIBUTE_TIME_MODIFIED, modified->tv_sec);
+            g_file_info_set_attribute_uint32(time, G_FILE_ATTRIBUTE_TIME_MODIFIED_NSEC, modified->tv_nsec);
+            (void)g_file_set_attributes_from_info(target, time, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, settingTime, nullptr);
+            g_object_unref(time);
+        }
+        g_object_unref(settingTime);
+    }
     g_object_unref(target);
     g_object_unref(source);
     return ok;
 }
 
-static bool onGvfs(const QString &path) {
-    const QString root = Mounter::root() + '/';
+static QString mtpPath(const QString &path) {
+    // Other backends can create files with their default permissions during a GIO copy.
+    const QString root = Mounter::root() + "/mtp:";
     if (path.startsWith(root))
-        return true;
-    // Reached through a link to the mount, its folder resolves there.
-    const QString folder = QFileInfo(QFileInfo(path).path()).canonicalFilePath();
-    return !folder.isEmpty() && (folder + '/').startsWith(root);
+        return path;
+    // Give GIO the mount path when it was reached through a link to a folder.
+    const QFileInfo file(path);
+    const QString folder = QFileInfo(file.path()).canonicalFilePath() + '/';
+    return folder.startsWith(root) ? folder + file.fileName() : QString();
 }
 
 // Copies a file a piece at a time, so a big one can be stopped partway (and
@@ -376,8 +354,12 @@ static bool onGvfs(const QString &path) {
 // it's made with them, so a private file is never open to others while it's
 // copied.
 static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified = nullptr) {
-    if (FileOps::copiesThroughGio || onGvfs(from) || onGvfs(to))
+    if (FileOps::copiesThroughGio)
         return copyWithGio(from, to, job, modified);
+    const QString mtpFrom = mtpPath(from);
+    const QString mtpTo = mtpPath(to);
+    if (!mtpFrom.isEmpty() || !mtpTo.isEmpty())
+        return copyWithGio(mtpFrom.isEmpty() ? from : mtpFrom, mtpTo.isEmpty() ? to : mtpTo, job, modified);
     QFile in, out(to);
     // An open that waits would hold a pipe nobody writes to, or a file another program holds a lease on, out of Stop's reach; the lease is asked for again until it's given up.
     int source;

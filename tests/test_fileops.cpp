@@ -3204,7 +3204,7 @@ private slots:
         QFile copy(dir.filePath("copy.bin"));
         QVERIFY(copy.open(QIODevice::ReadOnly));
         QVERIFY(copy.readAll() == data);
-        QVERIFY(copy.permissions() & QFile::ExeOwner);
+        QCOMPARE(copy.permissions(), QFile::permissions(dir.filePath("big.bin")));
 
         // Never over a file that's there, which is left as it was.
         write(dir.filePath("there.bin"), "mine");
@@ -3253,7 +3253,7 @@ private slots:
 
         // Moved, it keeps its modified time.
         write(dir.filePath("old.txt"), "old");
-        const QDateTime then = QDateTime::fromSecsSinceEpoch(1000000000, QTimeZone::UTC);
+        const QDateTime then = QDateTime::fromMSecsSinceEpoch(1000000000123, QTimeZone::UTC);
         {
             QFile old(dir.filePath("old.txt"));
             QVERIFY(old.open(QIODevice::ReadWrite));
