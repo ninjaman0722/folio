@@ -357,9 +357,13 @@ private slots:
             QCOMPARE(texture->textureSize(), QSize(128, 64));
             delete tile;
         }
+        previewing.keep(picture, remote, 1024, modified);
+        QCOMPARE(previewing.sharpCached(remote, 1024).size(), picture.size());
+
         // The cache is taken by name alone: the file on the share isn't even
         // looked at, so one gone (or a server not answering) changes nothing.
         QVERIFY(QFile::rename(remote, remote + ".away"));
+        QCOMPARE(browsing.sharpCached(remote, 1024).size(), made.size());
         QCOMPARE(browsing.loadCached(remote, 256, &found), Thumbnails::CacheLookup::Hit);
         QCOMPARE(browsing.load(remote, "image/png", 256).size(), QSize(128, 64));
         QVERIFY(QFile::rename(remote + ".away", remote));

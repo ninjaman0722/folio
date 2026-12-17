@@ -323,7 +323,7 @@ QImage Thumbnails::sharpFromCache(const QString &path, int pixels, const QDateTi
 }
 
 QImage Thumbnails::sharpCached(const QString &path, int pixels) const {
-    return sharpFromCache(path, pixels);
+    return mayRead(path) ? sharpFromCache(path, pixels) : cachedUpTo(path, pixels);
 }
 
 QImage Thumbnails::sharp(const QString &path, const QString &mime, int pixels, bool *fresh, QDateTime *read,
@@ -410,9 +410,10 @@ bool Thumbnails::mayRead(const QString &path) const {
 
 QImage Thumbnails::cachedUpTo(const QString &path, int pixels) const {
     // Another app may have made it at a size other than the one asked for.
+    const QString key = cacheKey(path);
     for (const int size : {1024, 512, 256, 128}) {
-        QImage image;
-        if (probeCache(path, size, true, &image) != CacheLookup::Hit)
+        QImage image(cachePath(key, size));
+        if (image.isNull())
             continue;
         if (image.width() > pixels || image.height() > pixels)
             image = image.scaled(pixels, pixels, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -487,18 +488,17 @@ QImage Thumbnails::loadNow(const QString &path, const QString &mime, int size, b
     // On a share the cache is looked up by name alone, as loadCached does:
     // checking it against the file would stat the file.
     if (!mayRead(path))
-        return probeCache(path, size, true, &cached) == CacheLookup::Hit ? cached
-                                                                         : cachedUpTo(path, bucketPixels(bucketFor(size)));
+        return loadCached(path, size, &cached) == CacheLookup::Hit ? cached : QImage();
     const CacheLookup probe = probeCache(path, size, false, &cached, modifiedOut);
     if (probe == CacheLookup::Hit)
         return cached;
     if (stop && stop())
         return {};
-    if (probe == CacheLookup::Failed)
-        return mayRead(path) ? QImage() : cachedUpTo(path, bucketPixels(bucketFor(size)));
-    // Made by nothing here, so nothing failed either.
+    // The path may have become a mount while the cache was checked.
     if (!mayRead(path))
         return cachedUpTo(path, bucketPixels(bucketFor(size)));
+    if (probe == CacheLookup::Failed)
+        return {};
 
     // A folder's peek asks for any picture ("image/*"); named by extension,
     // as the grid names it, it goes to the same thumbnailer as its tile.
@@ -890,9 +890,6 @@ QQuickImageResponse *ThumbnailProvider::requestImageResponse(const QString &id, 
             const QImage thumbnail = thumbnails->cached(path);
             if (thumbnail.isNull())
                 return QImage();
-            // The picture's own size isn't read from a share.
-            if (!thumbnails->mayRead(path))
-                return thumbnail;
             QImageReader reader(path);
             QSize original = reader.size();
             if (reader.transformation().testFlag(QImageIOHandler::TransformationRotate90))
