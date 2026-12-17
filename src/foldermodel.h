@@ -326,7 +326,7 @@ private:
     // opened in place are also watched for writes, by one inotify of the
     // model's own, and only the rows written to are read again.
     void watchWrites(const QString &folder);
-    void unwatchWrites(const QString &folder);
+    void unwatchWrites(const QString &folder, int keep = -1);
     void unwatchAllWrites();
     void readWrites();
     void refreshWritten();
@@ -335,6 +335,7 @@ private:
     QSocketNotifier *m_writesNotifier = nullptr;
     // Each watch's folder under every path it's open by.
     QHash<int, QStringList> m_writeWatches;
+    QSet<QString> m_rewatchWrites;
     QSet<QString> m_written;
     // The refresh whose reads are under way (0 for none).
     quint64 m_refreshes = 0;

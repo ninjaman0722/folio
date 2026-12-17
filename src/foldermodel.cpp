@@ -384,6 +384,7 @@ void FolderModel::setPath(const QString &path) {
     m_recountAll = false;
     m_expanded.clear();
     m_open.clear();
+    m_opening.clear();
     // Narrowing is of one folder's items; going elsewhere ends it.
     const bool narrowed = !m_narrow.isEmpty();
     m_narrow.clear();
@@ -659,6 +660,13 @@ bool statEntry(int dfd, const char *name, struct stat *st, int *linkError) {
     return ::fstatat(dfd, name, st, AT_SYMLINK_NOFOLLOW) == 0;
 }
 
+void setStatMetadata(FolderModel::Entry &entry, const struct stat &st) {
+    entry.size = S_ISLNK(st.st_mode) ? -1 : S_ISDIR(st.st_mode) ? 0 : qint64(st.st_size);
+    entry.modified = QDateTime::fromMSecsSinceEpoch(qint64(st.st_mtim.tv_sec) * 1000LL
+                                                    + qint64(st.st_mtim.tv_nsec) / 1000000LL,
+                                                    QTimeZone::UTC);
+}
+
 FolderModel::Entry entryFromStat(const QString &name, const QString &fullPath, const struct stat *st,
                                  const QMimeDatabase &mimes, int linkError = 0) {
     FolderModel::Entry e;
@@ -666,11 +674,8 @@ FolderModel::Entry entryFromStat(const QString &name, const QString &fullPath, c
     e.path = fullPath;
     const bool brokenLink = st && S_ISLNK(st->st_mode);
     e.isDir = st && S_ISDIR(st->st_mode);
-    e.size = brokenLink ? -1 : (!st || e.isDir) ? 0 : qint64(st->st_size);
     if (st)
-        e.modified = QDateTime::fromMSecsSinceEpoch(qint64(st->st_mtim.tv_sec) * 1000LL
-                                                    + qint64(st->st_mtim.tv_nsec) / 1000000LL,
-                                                    QTimeZone::UTC);
+        setStatMetadata(e, *st);
     if (e.isDir) {
         e.mime = QStringLiteral("inode/directory");
         e.kind = QStringLiteral("folder");
@@ -1962,6 +1967,11 @@ int FolderModel::itemCount(const QString &folder, bool showHidden, const std::fu
 void FolderModel::reload() {
     if (m_path.isEmpty())
         return;
+    const auto rewatch = std::exchange(m_rewatchWrites, {});
+    for (const QString &folder : rewatch)
+        if (folder == m_path || m_expanded.contains(folder))
+            watchWrites(folder);
+    m_opening.clear();
     const quint64 generation = ++m_generation;
     *m_latest = generation;
     ++m_countGeneration;
@@ -2505,6 +2515,8 @@ void FolderModel::setExpanded(int row, bool expanded) {
         if (generation != m_generation || m_opening.value(folder) != opening)
             return;
         m_opening.remove(folder);
+        if (!m_written.isEmpty() && !m_writeSettle.isActive())
+            m_writeSettle.start();
         const auto &[items, error] = watcher->result();
         if (!error.isEmpty()) {
             failExpanded(folder, error);
@@ -2600,9 +2612,11 @@ void FolderModel::watchWrites(const QString &folder) {
     }
     // One watch on the folder itself, however many items it holds.
     const int wd = ::inotify_add_watch(m_writes, QFile::encodeName(folder).constData(),
-                                       IN_MODIFY | IN_CLOSE_WRITE | IN_ONLYDIR | IN_EXCL_UNLINK);
+                                       IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO | IN_MOVE_SELF
+                                           | IN_ONLYDIR | IN_EXCL_UNLINK);
     if (wd < 0)
         return;
+    unwatchWrites(folder, wd);
     // The same folder open under two paths (itself and a link to it) shares
     // one watch, and each path has rows of its own to refresh.
     QStringList &paths = m_writeWatches[wd];
@@ -2610,9 +2624,9 @@ void FolderModel::watchWrites(const QString &folder) {
         paths.append(folder);
 }
 
-void FolderModel::unwatchWrites(const QString &folder) {
+void FolderModel::unwatchWrites(const QString &folder, int keep) {
     for (auto it = m_writeWatches.begin(); it != m_writeWatches.end(); ++it) {
-        if (!it->removeOne(folder))
+        if (it.key() == keep || !it->removeOne(folder))
             continue;
         // Kept while another path to the same folder is still open.
         if (it->isEmpty()) {
@@ -2627,6 +2641,7 @@ void FolderModel::unwatchAllWrites() {
     for (auto it = m_writeWatches.cbegin(); it != m_writeWatches.cend(); ++it)
         ::inotify_rm_watch(m_writes, it.key());
     m_writeWatches.clear();
+    m_rewatchWrites.clear();
     m_written.clear();
     m_writeSettle.stop();
     // What's still being read is for the folder left behind.
@@ -2647,9 +2662,12 @@ void FolderModel::readWrites() {
             if (event->mask & IN_Q_OVERFLOW) {
                 // Writes were missed: everything is read again.
                 m_debounce.start();
-            } else if (event->mask & IN_IGNORED) {
-                m_writeWatches.remove(event->wd);
-            } else if (event->len > 0 && !(event->mask & IN_ISDIR)) {
+            } else if (event->mask & (IN_IGNORED | IN_MOVE_SELF)) {
+                const QStringList folders = event->mask & IN_IGNORED
+                    ? m_writeWatches.take(event->wd) : m_writeWatches.value(event->wd);
+                for (const QString &folder : folders)
+                    m_rewatchWrites.insert(folder);
+            } else if (event->len > 0) {
                 const auto folders = m_writeWatches.constFind(event->wd);
                 if (folders == m_writeWatches.cend())
                     continue;
@@ -2658,11 +2676,23 @@ void FolderModel::readWrites() {
                 const QString name = exactFilename(event->name);
                 if (name.isNull())
                     continue;
-                for (const QString &folder : *folders)
-                    m_written.insert((folder.endsWith(QLatin1Char('/')) ? folder : folder + QLatin1Char('/')) + name);
+                for (const QString &folder : *folders) {
+                    const QString path = (folder.endsWith(QLatin1Char('/')) ? folder : folder + QLatin1Char('/')) + name;
+                    if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
+                        // A replaced directory or link can leave its old inode watched.
+                        const QString prefix = path + QLatin1Char('/');
+                        for (const QString &expanded : std::as_const(m_expanded))
+                            if (expanded == path || expanded.startsWith(prefix))
+                                m_rewatchWrites.insert(expanded);
+                    } else if (!(event->mask & IN_ISDIR)) {
+                        m_written.insert(path);
+                    }
+                }
             }
         }
     }
+    if (!m_rewatchWrites.isEmpty() && !m_debounce.isActive())
+        m_debounce.start();
     if (!m_written.isEmpty() && !m_writeSettle.isActive())
         m_writeSettle.start();
 }
@@ -2675,16 +2705,21 @@ void FolderModel::refreshWritten() {
     if (m_written.isEmpty() || m_loading || m_refreshing)
         return;
     const QSet<QString> written = std::exchange(m_written, {});
-    // Narrowed, a file can be listed without a row: its saved entry is
-    // refreshed all the same, or it comes back stale when narrowing ends.
-    QSet<QString> hidden;
-    for (const Entry &e : std::as_const(m_listed))
-        if (written.contains(e.path))
-            hidden.insert(e.path);
     QStringList paths;
-    for (const QString &path : written)
-        if (indexOfPath(path) >= 0 || hidden.contains(path))
-            paths.append(path);
+    if (!m_narrow.isEmpty()) {
+        // The saved listing includes files hidden by narrowing.
+        for (const Entry &e : std::as_const(m_listed))
+            if (written.contains(e.path))
+                paths.append(e.path);
+    } else {
+        for (const QString &path : written) {
+            // A child may have been read already but its row isn't shown yet.
+            if (m_opening.contains(path.left(path.lastIndexOf(QLatin1Char('/')))))
+                m_written.insert(path);
+            else if (indexOfPath(path) >= 0)
+                paths.append(path);
+        }
+    }
     if (paths.isEmpty())
         return; // Hidden, filtered out, or not listed yet.
     // By date or size a write can move the row: the folder is read again.
@@ -2716,16 +2751,18 @@ void FolderModel::refreshWritten() {
     });
     watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [paths, latest, generation] {
         QVector<Entry> fresh;
-        QMimeDatabase mimes;
         for (const QString &path : paths) {
             if (*latest != generation)
                 break;
             struct stat st;
             int linkError = 0;
             // Gone meanwhile: its deletion is the folder's own change.
-            if (statEntry(AT_FDCWD, QFile::encodeName(path).constData(), &st, &linkError))
-                fresh.push_back(entryFromStat(path.mid(path.lastIndexOf(QLatin1Char('/')) + 1), path, &st, mimes,
-                                              linkError));
+            if (statEntry(AT_FDCWD, QFile::encodeName(path).constData(), &st, &linkError)) {
+                Entry entry;
+                entry.path = path;
+                setStatMetadata(entry, st);
+                fresh.push_back(std::move(entry));
+            }
         }
         return fresh;
     }));

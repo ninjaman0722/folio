@@ -748,13 +748,16 @@ private slots:
         // Appended to, as `echo more >> a.txt` does: the same file, no
         // rename, so the folder itself doesn't change. Only its row does.
         QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        QSignalSpy counted(&model, &FolderModel::countChanged);
         QFile file(a);
         QVERIFY(file.open(QIODevice::Append));
-        file.write(" more");
-        file.close();
+        QCOMPARE(file.write(" more"), 5);
+        QVERIFY(file.flush());
         QTRY_COMPARE(model.get(row).value("size").toLongLong(), 8);
         QCOMPARE(model.get(row).value("modified").toDateTime(), QFileInfo(a).lastModified());
         QCOMPARE(reset.count(), 0);
+        QVERIFY(counted.count() > 0);
+        file.close();
 
         // Newest first, a write moves the file to the top.
         model.setSortMode("modified");
@@ -768,26 +771,6 @@ private slots:
         QCOMPARE(model.get(0).value("size").toLongLong(), 8);
     }
 
-    void folderModelTellsTheCurrentItemOfAWrite()
-    {
-        // The details column shows a snapshot of the current item, taken
-        // again on countChanged.
-        QTemporaryDir dir;
-        const QString a = dir.filePath("a.txt");
-        write(a, "one");
-        FolderModel model;
-        QSignalSpy loaded(&model, &FolderModel::loaded);
-        model.setPath(dir.path());
-        QVERIFY(loaded.wait(3000));
-        QSignalSpy counted(&model, &FolderModel::countChanged);
-        QFile file(a);
-        QVERIFY(file.open(QIODevice::Append));
-        file.write(" more");
-        file.close();
-        QTRY_COMPARE(model.get(model.indexOf("a.txt")).value("size").toLongLong(), 8);
-        QVERIFY(counted.count() > 0);
-    }
-
     void folderModelKeepsLoadingAFolderWrittenTo()
     {
         // A write while the folder is read waits for the read instead of
@@ -797,6 +780,12 @@ private slots:
         QTemporaryDir dir;
         const QString a = dir.filePath("a.txt");
         write(a, "one");
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path(), "modified", false);
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(model.get(model.indexOf("a.txt")).value("size").toLongLong(), 3);
+        loaded.clear();
         QThreadPool *pool = &FolderModel::listingPool();
         pool->waitForDone();
         const int threads = pool->maxThreadCount();
@@ -809,10 +798,7 @@ private slots:
             pool->setMaxThreadCount(threads);
         });
         pool->start([&] { first.tryAcquire(1, 10000); });
-
-        FolderModel model;
-        QSignalSpy loaded(&model, &FolderModel::loaded);
-        model.setPath(dir.path());
+        model.reload();
         QVERIFY(model.loading());
         pool->start([&] { second.tryAcquire(1, 10000); });
         QFile file(a);
@@ -825,9 +811,9 @@ private slots:
 
         first.release();
         QVERIFY(loaded.wait(3000));
+        QCOMPARE(loaded.count(), 1);
         second.release();
         QTRY_COMPARE(model.get(model.indexOf("a.txt")).value("size").toLongLong(), 8);
-        QCOMPARE(loaded.count(), 1);
     }
 
     void folderModelRefreshesFilesNarrowedAway()
@@ -911,6 +897,33 @@ private slots:
         QTRY_COMPARE(model.count(), 3);
         append();
         QTRY_COMPARE(size(dir.filePath("link/f.txt")), 13);
+    }
+
+    void folderModelRefreshesFilesInAReplacedExpandedFolder()
+    {
+        QTemporaryDir dir;
+        QDir root(dir.path());
+        QVERIFY(root.mkdir("open"));
+        QVERIFY(root.mkdir("replacement"));
+        const QString path = dir.filePath("open/report.txt");
+        write(path, "old");
+        write(dir.filePath("replacement/report.txt"), "replacement");
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        model.setExpanded(model.indexOf("open"), true);
+        const auto size = [&] { return model.get(model.indexOfPath(path)).value("size", -1).toLongLong(); };
+        QTRY_COMPARE(size(), 3);
+
+        QVERIFY(root.rename("open", "away"));
+        QVERIFY(root.rename("replacement", "open"));
+        QTRY_COMPARE(size(), 11);
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::Append));
+        QCOMPARE(file.write(" grows"), 6);
+        file.close();
+        QTRY_COMPARE(size(), 17);
     }
 
     void folderModelRefreshesFilesNamedLikeAByteOrderMark()
