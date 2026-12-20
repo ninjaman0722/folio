@@ -292,11 +292,16 @@ private:
 
 // MTP devices can require a whole-file transfer. GIO hands the file to the
 // mount's backend, as `gio copy` does.
-static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified) {
+static bool copyWithGio(const QString &from, const QString &to, const QByteArray &fromUri, const QByteArray &toUri,
+                        FileOps::Job *job, const timespec *modified) {
     if (job && job->cancelled)
         return false;
-    GFile *source = g_file_new_for_path(QFile::encodeName(from).constData());
-    GFile *target = g_file_new_for_path(QFile::encodeName(to).constData());
+    const auto file = [](const QString &path, const QByteArray &uri) {
+        return uri.isEmpty() ? g_file_new_for_path(QFile::encodeName(path).constData())
+                             : g_file_new_for_uri(uri.constData());
+    };
+    GFile *source = file(from, fromUri);
+    GFile *target = file(to, toUri);
     GCancellable *cancellable = g_cancellable_new();
     struct Progress {
         FileOps::Job *job;
@@ -335,15 +340,20 @@ static bool copyWithGio(const QString &from, const QString &to, FileOps::Job *jo
     return ok;
 }
 
-static QString mtpPath(const QString &path) {
-    // Other backends can create files with their default permissions during a GIO copy.
-    const QString root = Mounter::root() + "/mtp:";
-    if (path.startsWith(root))
-        return path;
-    // Give GIO the mount path when it was reached through a link to a folder.
-    const QFileInfo file(path);
-    const QString folder = QFileInfo(file.path()).canonicalFilePath() + '/';
-    return folder.startsWith(root) ? folder + file.fileName() : QString();
+static QByteArray mtpUri(QString path) {
+    const QString prefix = Mounter::root() + "/mtp:host=";
+    if (!path.startsWith(prefix)) {
+        const QFileInfo file(path);
+        path = QFileInfo(file.path()).canonicalFilePath() + '/' + file.fileName();
+        if (!path.startsWith(prefix))
+            return {};
+    }
+    const qsizetype slash = path.indexOf('/', prefix.size());
+    if (slash <= prefix.size())
+        return {};
+    // GVfs has already escaped the device address in the mount's name.
+    return "mtp://" + path.mid(prefix.size(), slash - prefix.size()).toUtf8()
+           + QUrl::toPercentEncoding(path.mid(slash), "/");
 }
 
 // Copies a file a piece at a time, so a big one can be stopped partway (and
@@ -354,12 +364,10 @@ static QString mtpPath(const QString &path) {
 // it's made with them, so a private file is never open to others while it's
 // copied.
 static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, const timespec *modified = nullptr) {
-    if (FileOps::copiesThroughGio)
-        return copyWithGio(from, to, job, modified);
-    const QString mtpFrom = mtpPath(from);
-    const QString mtpTo = mtpPath(to);
-    if (!mtpFrom.isEmpty() || !mtpTo.isEmpty())
-        return copyWithGio(mtpFrom.isEmpty() ? from : mtpFrom, mtpTo.isEmpty() ? to : mtpTo, job, modified);
+    const QByteArray fromUri = mtpUri(from);
+    const QByteArray toUri = mtpUri(to);
+    if (FileOps::copiesThroughGio || !fromUri.isEmpty() || !toUri.isEmpty())
+        return copyWithGio(from, to, fromUri, toUri, job, modified);
     QFile in, out(to);
     // An open that waits would hold a pipe nobody writes to, or a file another program holds a lease on, out of Stop's reach; the lease is asked for again until it's given up.
     int source;
