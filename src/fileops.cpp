@@ -323,6 +323,14 @@ static bool copyWithGio(const QString &from, const QString &to, const QByteArray
         ok = g_file_copy(source, target, flags, cancellable, onProgress, &progress, nullptr);
     }
     g_object_unref(cancellable);
+    // MTP counts its transfer's own framing as bytes copied (a dozen or so a
+    // file), so the file's count is put right from its size on whichever side
+    // is local, which costs no trip to the device.
+    if (ok && job && (fromUri.isEmpty() || toUri.isEmpty())) {
+        const QFileInfo local(fromUri.isEmpty() ? from : to);
+        if (local.exists())
+            job->bytes += local.size() - progress.counted;
+    }
     if (ok && modified) {
         GCancellable *settingTime = g_cancellable_new();
         {
