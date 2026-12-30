@@ -6,6 +6,7 @@
 
 #include <QClipboard>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -31,6 +32,8 @@
 #include <optional>
 #include <poll.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <thread>
 #include <unistd.h>
 
 // GIO's headers use `signals` as a struct member, which Qt defines as a
@@ -263,6 +266,40 @@ static bool waitForCopy(int fd) {
     return ::fdatasync(fd) == 0 || cantBeAsked(errno);
 }
 
+// Bytes of the open file still in the page cache on their way to its drive,
+// or -1 when the kernel can't say (before Linux 6.5).
+static qint64 bytesOnTheirWay(int fd) {
+    struct { quint64 offset, length; } all{0, 0};
+    struct { quint64 cached, dirty, writing, evicted, recentlyEvicted; } pages{};
+    constexpr long cachestatCall = 451; // the same on every architecture Folio runs on
+    if (::syscall(cachestatCall, fd, &all, &pages, 0) != 0)
+        return -1;
+    return qint64(pages.dirty + pages.writing) * ::sysconf(_SC_PAGESIZE);
+}
+
+// Waits for a big copy to reach its drive, calling `progress` as it goes. The
+// kernel is asked to write (syncfs) rather than the file synced from here:
+// cheap USB sticks took two to three times as long when the copy pushed its
+// own data out. That asks for the whole drive, so it's left to finish by
+// itself once this file is there, or Stop is pressed.
+template <typename Progress>
+static bool waitForBigCopy(int fd, FileOps::Job *job, Progress progress) {
+    if (const int own = bytesOnTheirWay(fd) > 0 ? ::fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1; own >= 0) {
+        const auto finished = std::make_shared<std::atomic<bool>>(false);
+        std::thread([own, finished] {
+            ::syncfs(own);
+            ::close(own);
+            *finished = true;
+        }).detach();
+        while (!*finished && !(job && job->cancelled) && bytesOnTheirWay(fd) > 0) {
+            progress();
+            ::usleep(stopCheckMs * 1000);
+        }
+    }
+    // Little or nothing is left to write: this is for its errors.
+    return (job && job->cancelled) || waitForCopy(fd);
+}
+
 static bool waitForSmallCopies(FileOps::Job &job, QString *error) {
     bool ok = true;
     for (const auto &copy : job.unwaitedFiles) {
@@ -331,17 +368,28 @@ static bool copyFile(const QString &from, const QString &to, QString *error, boo
         return false;
     bool kernel = true, ok = true;
     QByteArray buffer;
-    // On another drive (a USB stick, say), what's written is pushed out to
-    // it as the copy goes, a piece behind, so the bytes counted are the
-    // drive's and not the page cache's. Otherwise a slow drive shows the
-    // copy done while gigabytes are still on their way, and ejecting it
-    // then waits for them.
+    // On another drive (a USB stick, say), the bytes counted are those the
+    // drive has, not those in the page cache. Otherwise a slow drive shows
+    // the copy done while hundreds of megabytes are still on their way, and
+    // ejecting it then waits for them.
     struct stat sourceStat, targetStat;
     const bool crossDrive = ::fstat(in.handle(), &sourceStat) == 0 && ::fstat(out.handle(), &targetStat) == 0
                             && (FileOps::everyDriveAnother || anotherDrive(sourceStat.st_dev, targetStat.st_dev, from, to));
-    bool pushOut = crossDrive;
-    off64_t written = 0, pushed = 0, waited = 0, counted = 0;
+    off64_t written = 0, counted = 0;
     constexpr off64_t piece = 8 << 20;
+    const auto count = [&](off64_t progress) {
+        if (job && progress > counted) {
+            job->bytes += progress - counted;
+            counted = progress;
+        }
+    };
+    const auto countArrived = [&] {
+        const qint64 left = bytesOnTheirWay(out.handle());
+        count(left < 0 ? written : written - left);
+    };
+    // Asking goes through all of the file that's cached, so not each time round.
+    QElapsedTimer asked;
+    asked.start();
     for (;;) {
         if (job && job->cancelled) {
             ok = false;
@@ -375,32 +423,11 @@ static bool copyFile(const QString &from, const QString &to, QString *error, boo
             break;
         }
         written += n;
-        if (pushOut && written - pushed >= piece) {
-            // Start the new piece on its way, then wait for the one before
-            // it, so the drive always has the next to write. The first piece
-            // has none before it: a length of 0 would mean the whole file.
-            // A drive that can't be asked (some FUSE ones) is left to the
-            // cache; one that fails the write fails the copy.
-            const bool pushing = ::sync_file_range(out.handle(), pushed, written - pushed, SYNC_FILE_RANGE_WRITE) == 0
-                                 && (pushed == waited
-                                     || ::sync_file_range(out.handle(), waited, pushed - waited,
-                                                          SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE
-                                                              | SYNC_FILE_RANGE_WAIT_AFTER) == 0);
-            if (pushing) {
-                waited = pushed;
-                pushed = written;
-            } else {
-                if (!cantBeAsked(errno)) {
-                    ok = false;
-                    break;
-                }
-                pushOut = false;
-            }
-        }
-        const off64_t progress = pushOut ? waited : written;
-        if (job && progress != counted) {
-            job->bytes += progress - counted;
-            counted = progress;
+        if (!crossDrive) {
+            count(written);
+        } else if (written >= piece && asked.elapsed() >= stopCheckMs) {
+            countArrived();
+            asked.restart();
         }
     }
     // Stop pressed as the file ended stops it before the drive is waited for.
@@ -409,7 +436,7 @@ static bool copyFile(const QString &from, const QString &to, QString *error, boo
     if (ok && crossDrive) {
         // A move waits before deleting its original. Small copies can start
         // writeback together while there is still an original to fall back on.
-        if (!move && job && pushOut && pushed == 0) {
+        if (!move && job && written < piece) {
             constexpr size_t mostHeld = 256;
             if (::sync_file_range(out.handle(), 0, 0, SYNC_FILE_RANGE_WRITE) != 0) {
                 ok = cantBeAsked(errno);
@@ -430,7 +457,7 @@ static bool copyFile(const QString &from, const QString &to, QString *error, boo
             }
         }
         if (ok && !deferred)
-            ok = waitForCopy(out.handle());
+            ok = written < piece ? waitForCopy(out.handle()) : waitForBigCopy(out.handle(), job, countArrived);
     }
     // Stop pressed while the drive caught up still stops a move before its
     // original goes.
