@@ -20,6 +20,7 @@
 #include <QStorageInfo>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <QUrl>
 #include <QTimer>
 #include <QtConcurrent>
@@ -33,7 +34,6 @@
 #include <poll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <thread>
 #include <unistd.h>
 
 // GIO's headers use `signals` as a struct member, which Qt defines as a
@@ -274,7 +274,8 @@ static qint64 bytesOnTheirWay(int fd) {
     constexpr long cachestatCall = 451; // the same on every architecture Folio runs on
     if (::syscall(cachestatCall, fd, &all, &pages, 0) != 0)
         return -1;
-    return qint64(pages.dirty + pages.writing) * ::sysconf(_SC_PAGESIZE);
+    static const long pageSize = ::sysconf(_SC_PAGESIZE);
+    return qint64(pages.dirty + pages.writing) * pageSize;
 }
 
 // Waits for a big copy to reach its drive, calling `progress` as it goes. The
@@ -286,18 +287,25 @@ template <typename Progress>
 static bool waitForBigCopy(int fd, FileOps::Job *job, Progress progress) {
     if (const int own = bytesOnTheirWay(fd) > 0 ? ::fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1; own >= 0) {
         const auto finished = std::make_shared<std::atomic<bool>>(false);
-        std::thread([own, finished] {
+        // As in Places, a stuck mount mustn't hold up quitting. If the pool
+        // is full, keep checking progress and Stop until a slot opens.
+        static QThreadPool *const pool = new QThreadPool;
+        const auto sync = [own, finished] {
             ::syncfs(own);
             ::close(own);
             *finished = true;
-        }).detach();
-        while (!*finished && !(job && job->cancelled) && bytesOnTheirWay(fd) > 0) {
-            progress();
+        };
+        bool started = false;
+        while (!*finished && !(job && job->cancelled) && progress()) {
+            if (!started)
+                started = pool->tryStart(sync);
             ::usleep(stopCheckMs * 1000);
         }
+        if (!started)
+            ::close(own);
     }
-    // Little or nothing is left to write: this is for its errors.
-    return (job && job->cancelled) || waitForCopy(fd);
+    // Only the file's own wait reports whether this copy succeeded.
+    return !(job && job->cancelled) && waitForCopy(fd);
 }
 
 static bool waitForSmallCopies(FileOps::Job &job, QString *error) {
@@ -386,6 +394,7 @@ static bool copyFile(const QString &from, const QString &to, QString *error, boo
     const auto countArrived = [&] {
         const qint64 left = bytesOnTheirWay(out.handle());
         count(left < 0 ? written : written - left);
+        return left > 0;
     };
     // Asking goes through all of the file that's cached, so not each time round.
     QElapsedTimer asked;
